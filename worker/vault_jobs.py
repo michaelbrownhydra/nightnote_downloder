@@ -220,6 +220,14 @@ class VaultJobs:
         )
         hb = asyncio.create_task(self._heartbeat())
         logger.info("📦 صف NightNote Vault فعال شد")
+        try:  # تشخیص: بات تو کانال انبار چه دسترسی‌ای داره
+            vault = await self._cfg("VAULT_CHAT_ID", "vault:chat_id")
+            me = await self.bot.get_me()
+            ch = await self.bot.get_chat(int(vault))
+            m = await self.bot.get_chat_member(int(vault), me.id)
+            logger.info(f"[vault] کانال انبار {vault} «{ch.title}» env={'yes' if _env('VAULT_CHAT_ID') else 'no'}: @{me.username} status={m.status} can_post={getattr(m, 'can_post_messages', None)}")
+        except Exception as e:
+            logger.warning(f"[vault] تشخیص کانال انبار: {type(e).__name__}: {str(e)[:150]}")
         backoff = 5
         try:
             while True:
