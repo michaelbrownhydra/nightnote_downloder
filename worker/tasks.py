@@ -1718,15 +1718,26 @@ def download_file(self, job_id: int, quality: str = "best"):
                         # (نه عنوان خامِ ویدیوی یوتیوب) جایگزین می‌شن.
                         search_query = build_search_query(track)
                         outtmpl = str(temp_dir / '%(title)s.%(ext)s')
+                        # نسخه‌های دست‌کاری‌شده (slowed/reverb/speed up/8D/nightcore/remix/cover)
+                        # رد می‌شن، مگر خودِ عنوان اسپاتیفای همینو بگه؛ از ۵ نتیجه اولین سالم برداشته می‌شه
+                        _bad = [w for w in ("slow", "reverb", "sped", "speed", "8d", "nightcore",
+                                            "remix", "cover", "karaoke", "instrumental", "live")
+                                if w not in (track.title or "").lower()]
+                        _mf = "title !~= '(?i)(" + "|".join(_bad) + ")'" if _bad else None
+                        _filter_args = (["--match-filter", _mf] if _mf else []) + ["--max-downloads", "1"]
                         cmd = [
                             *YTDLP_CMD,
-                            f'ytsearch1:{search_query} audio',
+                            f'ytsearch5:{search_query} audio',
                             '-x', '--audio-format', 'mp3', '--audio-quality', '0',
-                            '-o', outtmpl, '--no-playlist',
+                            '-o', outtmpl, '--no-playlist', *_filter_args,
                         ]
                         returncode, stderr_text = await _run_ytdlp_with_progress(
                             cmd, status, settings.DOWNLOAD_TIMEOUT, details=_details
                         )
+                        if returncode == 101:  # --max-downloads رسید = موفق
+                            returncode = 0
+                        if returncode == 0 and not any(temp_dir.glob("*.mp3")):
+                            returncode, stderr_text = 1, "همه‌ی نتیجه‌ها فیلتر شدن (نسخه‌ی دست‌کاری‌شده)"
 
                         # همون باگی که قبلاً پیدا شد: چون job.url خودِ لینک
                         # اسپاتیفایه (نه یوتیوب)، این مسیر وارد بلوک retry عمومی
@@ -1750,10 +1761,16 @@ def download_file(self, job_id: int, quality: str = "best"):
                                 _yt_cookie = resolve_cookie_file(settings.YOUTUBE_COOKIE_FILE, settings.COOKIES_FILE)
                                 if _yt_cookie:
                                     retry_args += ['--cookies', _yt_cookie]
-                                retry_cmd = cmd[:1] + retry_args + cmd[1:]
+                                # آپشن‌ها باید بعد از «python -m yt_dlp» بیان، نه بعد از python
+                                _n0 = len(YTDLP_CMD)
+                                retry_cmd = cmd[:_n0] + retry_args + cmd[_n0:]
                                 returncode, stderr_text = await _run_ytdlp_with_progress(
                                     retry_cmd, status, settings.DOWNLOAD_TIMEOUT, details=_details
                                 )
+                                if returncode == 101:
+                                    returncode = 0
+                                if returncode == 0 and not any(temp_dir.glob("*.mp3")):
+                                    returncode = 1
                                 if returncode == 0:
                                     break
 
@@ -1773,10 +1790,14 @@ def download_file(self, job_id: int, quality: str = "best"):
                                 force=True,
                             )
                             _n = len(YTDLP_CMD)
-                            sc_cmd = cmd[:_n] + [f"scsearch1:{search_query} audio"] + cmd[_n + 1:]
+                            sc_cmd = cmd[:_n] + [f"scsearch5:{search_query}"] + cmd[_n + 1:]
                             returncode, stderr_text = await _run_ytdlp_with_progress(
                                 sc_cmd, status, settings.DOWNLOAD_TIMEOUT, details=_details
                             )
+                            if returncode == 101:
+                                returncode = 0
+                            if returncode == 0 and not any(temp_dir.glob("*.mp3")):
+                                returncode = 1
 
                         # فال‌بک ۲: spotidown.co با مرورگر ابری Steel (MP3 کامل ۳۲۰)
                         if returncode != 0 and settings.STEEL_API_KEY:
