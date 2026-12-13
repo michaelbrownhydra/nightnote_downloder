@@ -138,6 +138,7 @@ def _build_process_list() -> list[tuple[str, list[str]]]:
 
 def main() -> int:
     procs: list[tuple[str, subprocess.Popen, Path]] = []
+    gov = None
     log_files = []
     stop_requested = {"flag": False}
 
@@ -168,7 +169,27 @@ def main() -> int:
                 log_path,
             ))
 
+        # گاورنر CPU: ورکر و ffmpeg/yt-dlp رو وقتی میانگین CPU بالا رفت مکث می‌ده
+        # تا Wispbyte سرور رایگان رو به‌خاطر CPU خاموش نکنه. بات/وب مکث نمی‌کنن.
+        gov = None
+        try:
+            from utils.cpu_governor import CpuGovernor
+            gov = CpuGovernor(
+                protect_pids=[p.pid for n, p, _ in procs if n != "worker"],
+                heavy_root_pids=[p.pid for n, p, _ in procs if n == "worker"],
+            )
+            print(f"[run_all] گاورنر CPU: enabled={gov.enabled} target={gov.target} window={gov.window}s", flush=True)
+        except Exception as e:
+            print(f"[run_all] گاورنر CPU لود نشد: {e}", flush=True)
+
         while not stop_requested["flag"]:
+            if gov is not None:
+                try:
+                    gov.tick()
+                except Exception as e:
+                    print(f"[run_all] خطای گاورنر: {e}", flush=True)
+                    gov.release_all()
+                    gov = None
             for name, proc, log_path in procs:
                 code = proc.poll()
                 if code is not None:
@@ -178,6 +199,11 @@ def main() -> int:
             time.sleep(0.5)
         return 0
     finally:
+        try:
+            if gov is not None:
+                gov.release_all()
+        except Exception:
+            pass
         for name, proc, _log_path in procs:
             if proc.poll() is None:
                 proc.terminate()
