@@ -307,14 +307,25 @@ class VaultJobs:
             thumb = await _make_thumb(thumbs[0] if thumbs else None, out_dir)
             duration = int(float(info.get("duration") or 0)) or None
             src_url = info.get("webpage_url") or (job.get("url") if str(job.get("url", "")).startswith("http") else "")
-            msg = await self.bot.send_audio(
-                chat_id=int(vault),
-                audio=FSInputFile(str(path), filename=audio_filename(title, performer)),
-                title=title or None, performer=performer or None, duration=duration,
-                thumbnail=FSInputFile(str(thumb)) if thumb else None,
-                caption=src_url or None,
-                request_timeout=300,
-            )
+            try:
+                msg = await self.bot.send_audio(
+                    chat_id=int(vault),
+                    audio=FSInputFile(str(path), filename=audio_filename(title, performer)),
+                    title=title or None, performer=performer or None, duration=duration,
+                    thumbnail=FSInputFile(str(thumb)) if thumb else None,
+                    caption=src_url or None,
+                    request_timeout=300,
+                )
+            except Exception as e1:
+                if "BadRequest" not in type(e1).__name__:
+                    raise
+                logger.warning(f"[vault] send_audio {job_id}: {str(e1)[:200]} → بدون کاور/کپشن دوباره")
+                msg = await self.bot.send_audio(
+                    chat_id=int(vault),
+                    audio=FSInputFile(str(path), filename=audio_filename(title, performer)),
+                    title=(title or "")[:64] or None, performer=(performer or "")[:64] or None,
+                    request_timeout=300,
+                )
             a = msg.audio
             if key and not key.startswith("|"):
                 try:
@@ -330,7 +341,7 @@ class VaultJobs:
             logger.info(f"[vault] job {job_id} → پیام {msg.message_id} تو انبار")
         except Exception as e:
             logger.warning(f"[vault] job {job_id}: {type(e).__name__}: {str(e)[:150]}")
-            await self.notify({**base, "ok": False, "error": f"{type(e).__name__}"})
+            await self.notify({**base, "ok": False, "error": f"{type(e).__name__}: {str(e)[:120]}"})
         finally:
             shutil.rmtree(out_dir, ignore_errors=True)
 
