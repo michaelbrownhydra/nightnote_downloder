@@ -27,6 +27,8 @@ class Settings(BaseSettings):
     # اکانت‌های اضافه برای چرخش (مسیرها با کاما). فایل دومِ کنار
     # INSTAGRAM_COOKIE_FILE (مثلاً instagram2.txt) خودکار حساب می‌شه.
     INSTAGRAM_COOKIE_FILES: str = ""
+    # کلید Steel (steel.dev) برای فال‌بک اسپاتیفای از spotidown.co
+    STEEL_API_KEY: Optional[str] = None
     # یوتیوب - اختیاری. IP سرورهای دیتاسنتری این‌روزها بعضی‌وقتا از سمت
     # یوتیوب با 403 رد می‌شن (حتی برای ویدیوهای کاملاً عمومی)؛ کوکی یه
     # اکانت لاگین‌شده (فایل Netscape-format، مثل INSTAGRAM_COOKIE_FILE) اگه

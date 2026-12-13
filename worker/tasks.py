@@ -1774,6 +1774,23 @@ def download_file(self, job_id: int, quality: str = "best"):
                                 sc_cmd, status, settings.DOWNLOAD_TIMEOUT, details=_details
                             )
 
+                        # فال‌بک ۲: spotidown.co با مرورگر ابری Steel (MP3 کامل ۳۲۰)
+                        if returncode != 0 and settings.STEEL_API_KEY:
+                            await status.update(
+                                _status_text(
+                                    "🔁", "امتحان با spotidown (مرورگر ابری)...",
+                                    percent=0, details=_details,
+                                ),
+                                force=True,
+                            )
+                            from utils import spotidown_steel
+                            sd_path = await spotidown_steel.download(job.url, temp_dir, settings.STEEL_API_KEY)
+                            if sd_path:
+                                returncode = 0
+                                download_method = "spotidown-steel"
+                            else:
+                                logger.warning(f"job {job_id}: spotidown/steel هم ناموفق بود")
+
                         # فال‌بک ۲ (آخر): پیش‌نمایش رسمی ۳۰ ثانیه‌ای خود اسپاتیفای -
                         # mp3 آزاد روی CDN عمومی‌شون؛ صادقانه با پسوند «پیش‌نمایش»
                         # تو عنوان ارسال می‌شه تا کاربر بدونه فایل کامل نیست
