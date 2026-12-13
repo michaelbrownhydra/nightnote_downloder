@@ -1,0 +1,348 @@
+"""
+صف آهنگ‌های «NightNote Vault» (کانال خصوصی ذخیره که هم این بات و هم Dash AI توش ادمین‌ان).
+
+Dash AI (@NightNoteai) وقتی آهنگی رو تو انبار و سایت‌های موزیک پیدا نکنه ولی یه مچ یوتیوب/اسپاتیفای
+داشته باشه، یه job رو با Upstash REST تو لیست Redis «vault:jobs» می‌ذاره:
+    {job_id, url, title, performer, chat_id, reply_to_message_id, key, ts}
+این ماژول داخل همون پروسه‌ی بات (سازگار با LITE_MODE، فقط asyncio) با BRPOP اون لیست رو می‌خونه،
+صدا رو با yt-dlp می‌گیره، با عنوان/خواننده/کاور تمیز تو کانال انبار می‌ذاره و نتیجه رو به
+POST {VAULT_DONE_URL} (هدر X-Vault-Secret) خبر می‌ده تا Dash AI فایل رو برای کاربر copy کنه.
+
+تنظیمات (همه اختیاری؛ Dash AI مقدارها رو خودش تو Redis می‌نویسه):
+    VAULT_JOBS_ENABLED   پیش‌فرض 1
+    VAULT_CHAT_ID        وگرنه کلید Redis «vault:chat_id»
+    VAULT_SHARED_SECRET  وگرنه کلید Redis «vault:secret»
+    VAULT_DONE_URL       وگرنه کلید Redis «vault:done_url» وگرنه آدرس پیش‌فرض
+    VAULT_REDIS_URL      وگرنه REDIS_URL
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import shutil
+import time
+from pathlib import Path
+from typing import Optional
+
+from loguru import logger
+
+JOBS_KEY = "vault:jobs"
+HB_KEY = "vault:hb"
+K2M_KEY = "vault:k2m"
+DEFAULT_DONE_URL = "https://dashai-bot.livershit.kdns.fr/vault/done"
+BRPOP_TIMEOUT = 50
+HB_EVERY = 40
+HB_TTL = 120
+MAX_AUDIO_MB = 49  # Bot API ابری: سقف آپلود ۵۰ مگ
+JOB_MAX_AGE = 15 * 60  # job قدیمی‌تر از این (مثلاً بعد از ری‌استارت طولانی) فقط «ناموفق» گزارش می‌شه
+
+
+def enabled() -> bool:
+    return os.environ.get("VAULT_JOBS_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def _env(name: str) -> str:
+    return (os.environ.get(name) or "").strip()
+
+
+def is_spotify_track(url: str) -> bool:
+    return "open.spotify.com/" in url and "/track/" in url
+
+
+def is_youtube(url: str) -> bool:
+    return any(h in url for h in ("youtube.com", "youtu.be"))
+
+
+def clean_name(s: str, limit: int = 120) -> str:
+    """کاراکترهای ممنوع اسم فایل + فاصله‌های اضافه."""
+    out = "".join(c for c in str(s or "") if c not in '\\/:*?"<>|\n\r\t').strip()
+    return " ".join(out.split())[:limit]
+
+
+def audio_filename(title: str, performer: str) -> str:
+    t, p = clean_name(title), clean_name(performer)
+    return (f"{p} - {t}" if p and t else (t or p or "audio")) + ".mp3"
+
+
+def build_cmd(ytdlp: list[str], src: str, out_dir: Path, extra: Optional[list[str]] = None) -> list[str]:
+    """دستور yt-dlp برای گرفتن MP3 + تامبنیل jpg و چاپ JSON مشخصات بعد از ذخیره."""
+    return [
+        *ytdlp, *(extra or []), src,
+        "-x", "--audio-format", "mp3", "--audio-quality", "0",
+        "--no-playlist", "--max-filesize", f"{MAX_AUDIO_MB}M",
+        "--match-filter", "duration < 1200",
+        "--write-thumbnail", "--convert-thumbnails", "jpg",
+        "--no-progress", "--no-warnings",
+        "-o", str(out_dir / "%(id)s.%(ext)s"),
+        "--print", "after_move:%(.{filepath,duration,title,uploader,webpage_url})j",
+    ]
+
+
+def parse_print(stdout: str) -> Optional[dict]:
+    """آخرین خط JSON خروجی --print."""
+    for line in reversed((stdout or "").strip().splitlines()):
+        line = line.strip()
+        if line.startswith("{") and line.endswith("}"):
+            try:
+                return json.loads(line)
+            except ValueError:
+                continue
+    return None
+
+
+def search_src(title: str, performer: str, site: str = "ytsearch1") -> str:
+    q = " ".join(x for x in (performer, title) if x).strip()
+    return f"{site}:{q} audio"
+
+
+async def _run(cmd: list[str], timeout: int) -> tuple[int, str, str]:
+    proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    try:
+        out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
+        return -9, "", "timeout"
+    return proc.returncode, out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
+
+
+async def _make_thumb(src: Optional[Path], out_dir: Path) -> Optional[Path]:
+    """کاور مربعی ۳۲۰ (سقف تلگرام برای thumbnail: jpg ≤200KB، ≤320px)."""
+    if not src or not src.exists() or not shutil.which("ffmpeg"):
+        return None
+    dst = out_dir / "cover320.jpg"
+    rc, _, _ = await _run([
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(src),
+        "-vf", "scale=320:320:force_original_aspect_ratio=increase,crop=320:320", "-q:v", "5", str(dst),
+    ], 60)
+    if rc == 0 and dst.exists() and 0 < dst.stat().st_size < 200_000:
+        return dst
+    return None
+
+
+async def download_audio(job: dict, out_dir: Path) -> tuple[Optional[dict], str]:
+    """MP3 رو با yt-dlp می‌گیره (یوتیوب ← player_clientهای دیگه ← ساندکلاود). (info, error)"""
+    from bot.config import settings
+    from utils.ytdlp_bin import YTDLP_CMD
+    from utils.ytdlp_extra import extra_ytdlp_args, resolve_cookie_file
+
+    url = str(job.get("url") or "")
+    title, performer = str(job.get("title") or ""), str(job.get("performer") or "")
+    if is_spotify_track(url):
+        try:
+            from utils.spotify_downloader import fetch_spotify_track, build_search_query
+            track = await fetch_spotify_track(url)
+        except Exception as e:  # pragma: no cover - شبکه
+            track = None
+            logger.warning(f"[vault] اسپاتیفای: {type(e).__name__}")
+        if track:
+            title, performer = title or track.title, performer or track.artist
+            src = f"ytsearch1:{build_search_query(track)} audio"
+        else:
+            src = search_src(title, performer)
+    elif url.startswith(("ytsearch", "scsearch")) or is_youtube(url) or "soundcloud.com" in url:
+        src = url
+    else:
+        return None, "unsupported url"
+
+    yt_like = src.startswith("ytsearch") or is_youtube(src)
+    base_extra = extra_ytdlp_args("https://www.youtube.com/" if yt_like else src, pot_base_url=settings.YTDLP_POT_PROVIDER_URL)
+    cookie = resolve_cookie_file(settings.YOUTUBE_COOKIE_FILE, settings.COOKIES_FILE) if yt_like else None
+    timeout = min(int(getattr(settings, "DOWNLOAD_TIMEOUT", 600) or 600), 600)
+
+    attempts: list[tuple[str, list[str]]] = [(src, list(base_extra))]
+    if yt_like:
+        for client in ("mweb", "android", "tv"):
+            extra = [*base_extra, "--extractor-args", f"youtube:player_client={client}"]
+            if cookie:
+                extra += ["--cookies", cookie]
+            attempts.append((src, extra))
+    attempts.append((search_src(title, performer, "scsearch1"), []))
+
+    last_err = ""
+    for i, (s, extra) in enumerate(attempts):
+        if s.startswith("scsearch"):
+            # نتیجه‌ی جست‌وجوی ساندکلاود آدرس api.soundcloud.com/...urn می‌ده که دانلود مستقیمش خطا می‌ده؛
+            # اول آدرس صفحه‌ی ترک رو می‌گیریم
+            rc0, out0, _ = await _run([*YTDLP_CMD, s, "--print", "webpage_url", "--no-warnings"], 90)
+            page = (out0 or "").strip().splitlines()[-1:] if rc0 == 0 else []
+            if page and page[0].startswith("https://soundcloud.com/"):
+                s = page[0]
+        rc, out, err = await _run(build_cmd(YTDLP_CMD, s, out_dir, extra), timeout)
+        info = parse_print(out) if rc == 0 else None
+        if info and info.get("filepath") and Path(info["filepath"]).exists():
+            info["source"] = s
+            return info, ""
+        last_err = (err or out or f"rc={rc}").strip().splitlines()[-1:] or [f"rc={rc}"]
+        last_err = last_err[0][:200]
+        logger.warning(f"[vault] تلاش {i + 1} برای job {job.get('job_id')} ناموفق: {last_err}")
+    return None, last_err
+
+
+class VaultJobs:
+    def __init__(self, bot, redis_url: str):
+        self.bot = bot
+        self.redis_url = redis_url
+        self.r = None
+        self._cfg_cache: dict[str, tuple[float, str]] = {}
+
+    async def _cfg(self, env_name: str, redis_key: str, default: str = "") -> str:
+        v = _env(env_name)
+        if v:
+            return v
+        hit = self._cfg_cache.get(redis_key)
+        if hit and time.time() - hit[0] < 300:
+            return hit[1]
+        try:
+            v = await self.r.get(redis_key) or ""
+        except Exception:
+            v = hit[1] if hit else ""
+        if v:
+            self._cfg_cache[redis_key] = (time.time(), v)
+        return v or default
+
+    async def _heartbeat(self):
+        while True:
+            try:
+                await self.r.set(HB_KEY, str(int(time.time())), ex=HB_TTL)
+            except Exception as e:
+                logger.warning(f"[vault] heartbeat: {type(e).__name__}")
+            await asyncio.sleep(HB_EVERY)
+
+    async def run(self):
+        import redis.asyncio as aioredis
+
+        self.r = aioredis.from_url(
+            self.redis_url, decode_responses=True,
+            socket_timeout=BRPOP_TIMEOUT + 20, socket_connect_timeout=15, health_check_interval=30,
+        )
+        hb = asyncio.create_task(self._heartbeat())
+        logger.info("📦 صف NightNote Vault فعال شد")
+        backoff = 5
+        try:
+            while True:
+                try:
+                    item = await self.r.brpop(JOBS_KEY, timeout=BRPOP_TIMEOUT)
+                    backoff = 5
+                    if not item:
+                        continue
+                    try:
+                        job = json.loads(item[1])
+                    except ValueError:
+                        logger.warning("[vault] job خراب رد شد")
+                        continue
+                    await self.handle(job)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    logger.warning(f"[vault] حلقه‌ی صف: {type(e).__name__}: {str(e)[:120]}")
+                    await asyncio.sleep(backoff)
+                    backoff = min(backoff * 2, 120)
+        finally:
+            hb.cancel()
+
+    async def notify(self, payload: dict) -> bool:
+        import httpx
+
+        url = await self._cfg("VAULT_DONE_URL", "vault:done_url", DEFAULT_DONE_URL)
+        secret = await self._cfg("VAULT_SHARED_SECRET", "vault:secret")
+        if not secret:
+            logger.error("[vault] VAULT_SHARED_SECRET / vault:secret نیست؛ نتیجه به Dash AI نمی‌رسه")
+            return False
+        for i in range(3):
+            try:
+                async with httpx.AsyncClient(timeout=30) as c:
+                    res = await c.post(url, json=payload, headers={"X-Vault-Secret": secret})
+                if res.status_code < 500:
+                    if res.status_code != 200:
+                        logger.warning(f"[vault] done → {res.status_code}")
+                    return res.status_code == 200
+            except Exception as e:
+                logger.warning(f"[vault] done: {type(e).__name__}")
+            await asyncio.sleep(3 * (i + 1))
+        return False
+
+    async def handle(self, job: dict):
+        from aiogram.types import FSInputFile
+        from bot.config import settings
+
+        job_id = str(job.get("job_id") or "")
+        if not job_id:
+            return
+        base = {"job_id": job_id}
+        if time.time() - float(job.get("ts", 0)) / 1000 > JOB_MAX_AGE:
+            await self.notify({**base, "ok": False, "error": "stale job"})
+            return
+        vault = await self._cfg("VAULT_CHAT_ID", "vault:chat_id")
+        if not vault:
+            await self.notify({**base, "ok": False, "error": "no vault chat id"})
+            return
+        key = str(job.get("key") or "")
+        # قبلاً تو انبار گذاشته شده؟ (Dash AI و همین ماژول key→message_id رو تو vault:k2m نگه می‌دارن)
+        if key and not key.startswith("|"):
+            try:
+                mid = await self.r.hget(K2M_KEY, key)
+            except Exception:
+                mid = None
+            if mid:
+                await self.notify({**base, "ok": True, "existing": True, "message_id": int(mid)})
+                return
+
+        out_dir = Path(settings.TEMP_DIR) / "vault" / job_id
+        out_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            info, err = await download_audio(job, out_dir)
+            if not info:
+                await self.notify({**base, "ok": False, "error": err or "download failed"})
+                return
+            path = Path(info["filepath"])
+            if path.stat().st_size > MAX_AUDIO_MB * 1024 * 1024:
+                await self.notify({**base, "ok": False, "error": "too big"})
+                return
+            title = clean_name(job.get("title") or info.get("title") or path.stem, 200)
+            performer = clean_name(job.get("performer") or info.get("uploader") or "", 200)
+            thumbs = sorted(out_dir.glob("*.jpg"))
+            thumb = await _make_thumb(thumbs[0] if thumbs else None, out_dir)
+            duration = int(float(info.get("duration") or 0)) or None
+            src_url = info.get("webpage_url") or (job.get("url") if str(job.get("url", "")).startswith("http") else "")
+            msg = await self.bot.send_audio(
+                chat_id=int(vault),
+                audio=FSInputFile(str(path), filename=audio_filename(title, performer)),
+                title=title or None, performer=performer or None, duration=duration,
+                thumbnail=FSInputFile(str(thumb)) if thumb else None,
+                caption=src_url or None,
+                request_timeout=300,
+            )
+            a = msg.audio
+            if key and not key.startswith("|"):
+                try:
+                    await self.r.hset(K2M_KEY, key, str(msg.message_id))
+                except Exception:
+                    pass
+            await self.notify({
+                **base, "ok": True, "message_id": msg.message_id,
+                "file_unique_id": a.file_unique_id if a else "", "file_id": a.file_id if a else "",
+                "file_name": (a.file_name if a else "") or "", "duration": (a.duration if a else duration) or 0,
+                "title": title, "performer": performer, "url": src_url or "",
+            })
+            logger.info(f"[vault] job {job_id} → پیام {msg.message_id} تو انبار")
+        except Exception as e:
+            logger.warning(f"[vault] job {job_id}: {type(e).__name__}: {str(e)[:150]}")
+            await self.notify({**base, "ok": False, "error": f"{type(e).__name__}"})
+        finally:
+            shutil.rmtree(out_dir, ignore_errors=True)
+
+
+def start(bot) -> Optional[asyncio.Task]:
+    """از main() بات صدا زده می‌شه؛ task پس‌زمینه برمی‌گردونه (یا None اگه خاموش/بدون Redis باشه)."""
+    if not enabled():
+        logger.info("صف NightNote Vault خاموشه (VAULT_JOBS_ENABLED=0)")
+        return None
+    from bot.config import settings
+
+    url = _env("VAULT_REDIS_URL") or settings.REDIS_URL
+    if not url or "localhost" in url or "127.0.0.1" in url:
+        logger.info("صف NightNote Vault: REDIS_URL ابری ست نشده؛ غیرفعال")
+        return None
+    return asyncio.create_task(VaultJobs(bot, url).run(), name="vault-jobs")

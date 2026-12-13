@@ -3854,6 +3854,13 @@ async def main():
         logger.warning(f"لاگین خودکار اینستاگرام: {type(e).__name__}")
     await _check_instagram_cookie_freshness()
 
+    # صف آهنگ‌های NightNote Vault (jobهای Dash AI از Redis؛ داخل همین پروسه، سازگار با LITE_MODE)
+    try:
+        from worker import vault_jobs
+        _vault_task = vault_jobs.start(bot)  # noqa: F841 - رفرنس نگه داشته می‌شه تا task جمع نشه
+    except Exception as e:
+        logger.warning(f"صف NightNote Vault شروع نشد: {type(e).__name__}")
+
     logger.info("🔄 polling شروع شد...")
     try:
         await dp.start_polling(

@@ -412,3 +412,14 @@ MIT License
 این پروژه با حمایت و توسط **کانال NightNote** تولید و منتشر می‌شه:
 
 - 📣 کانال: [@NightNote_official](https://t.me/NightNote_official)
+
+## NightNote Vault (صف آهنگ‌های Dash AI)
+`worker/vault_jobs.py` داخل همون پروسه‌ی بات (asyncio، سازگار با LITE_MODE) لیست Redis `vault:jobs` رو با BRPOP می‌خونه.
+Dash AI (@NightNoteai) وقتی آهنگی رو نه تو انبار داره نه تو سایت‌ها، ولی مچ یوتیوب/اسپاتیفای داره، job می‌ذاره:
+`{job_id, url, title, performer, chat_id, reply_to_message_id, key, ts}`. دانلودر MP3 رو با yt-dlp می‌گیره
+(یوتیوب → player_clientهای mweb/android/tv → ساندکلاود)، با عنوان/خواننده/کاور ۳۲۰ تو کانال خصوصی «NightNote Vault»
+می‌ذاره (هر دو بات ادمین‌ان) و به `POST https://dashai-bot.livershit.kdns.fr/vault/done` با هدر `X-Vault-Secret` خبر می‌ده.
+- heartbeat: کلید `vault:hb` هر ۴۰ ثانیه (TTL ۱۲۰)؛ Dash AI فقط وقتی این کلید هست job می‌ذاره (وگرنه همون دکمه‌های لینک).
+- `vault:k2m` (hash): کلید نرمال‌شده‌ی «عنوان|خواننده» → message_id تو انبار (ضدتکرار).
+- `vault:chat_id`، `vault:secret`، `vault:done_url` رو Dash AI می‌نویسه؛ env های `VAULT_*` فقط override ان.
+- خاموش کردن: `VAULT_JOBS_ENABLED=0`.
