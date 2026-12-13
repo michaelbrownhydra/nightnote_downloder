@@ -20,6 +20,8 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 import httpx
+
+from utils import ig_pool
 from loguru import logger
 
 # App ID عمومیِ وب‌کلاینت instagram.com - مخصوص یه اکانت یا secret نیست
@@ -316,6 +318,22 @@ async def _fetch_via_html_fallback(url: str, cookie_file: Optional[str] = None) 
     return None
 
 
+def _is_reel_url(url: str) -> bool:
+    return bool(re.search(r"instagram\.com/(?:[^/]+/)?(?:reel|reels|tv)/", url or ""))
+
+
+def _missing_video(item: dict, url: str = "") -> bool:
+    """True اگه پست قاعدتاً ویدیوئه (ریل یا media_type=2) ولی video_versions نداره."""
+    def _vid_without_versions(it: dict) -> bool:
+        return it.get("media_type") == 2 and not it.get("video_versions")
+    if item.get("carousel_media"):
+        return any(_vid_without_versions(sub) for sub in item["carousel_media"])
+    if _vid_without_versions(item):
+        return True
+    is_reel = _is_reel_url(url) or item.get("product_type") == "clips"
+    return is_reel and not item.get("video_versions")
+
+
 async def fetch_instagram_post(url: str, cookie_file: Optional[str] = None) -> Optional[InstagramPost]:
     """
     عکس/کاروسل/ویدیو + موزیک پس‌زمینه‌ی یه پست اینستاگرام رو مستقیم می‌گیره
@@ -344,11 +362,24 @@ async def fetch_instagram_post(url: str, cookie_file: Optional[str] = None) -> O
             except Exception as e:
                 logger.warning(f"گرفتن اطلاعات پست اینستاگرام از API (anonymous) ناموفق بود: {e}")
 
+            # ریل/ویدیویی که anonymous فقط کاور (image_versions2) برگردونده، یعنی
+            # IP دیتاسنتر محدود شده؛ در این حالت هم باید با کوکی دوباره بگیریم.
+            if data and data.get("items") and _missing_video(data["items"][0], url):
+                logger.warning("اینستاگرام anonymous فقط کاور داد (بدون video_versions)، تلاش با کوکی")
+                data = None
+
             if (not data or not data.get("items")) and cookie_file:
-                try:
-                    data = await _fetch_via_api(media_id, cookie_file)
-                except Exception as e:
-                    logger.warning(f"گرفتن اطلاعات پست اینستاگرام از API (با کوکی) ناموفق بود: {e}")
+                for cf in ig_pool.ordered(cookie_file):
+                    try:
+                        data = await _fetch_via_api(media_id, cf)
+                    except Exception as e:
+                        logger.warning(f"گرفتن اطلاعات پست اینستاگرام از API (با کوکی) ناموفق بود: {e}")
+                        data = None
+                    if data and data.get("items") and not _missing_video(data["items"][0], url):
+                        ig_pool.mark_good(cf)
+                        break
+                    ig_pool.mark_bad(cf, "API بدون نتیجه/بدون ویدیو")
+                    data = None
 
     if not data or not data.get("items"):
         try:
@@ -358,12 +389,19 @@ async def fetch_instagram_post(url: str, cookie_file: Optional[str] = None) -> O
             result = None
 
         if not result and cookie_file:
-            try:
-                result = await _fetch_via_html_fallback(url, cookie_file=cookie_file)
-            except Exception as e:
-                logger.warning(f"گرفتن اطلاعات پست اینستاگرام از HTML (با کوکی) ناموفق بود: {e}")
-                result = None
+            for cf in ig_pool.ordered(cookie_file):
+                try:
+                    result = await _fetch_via_html_fallback(url, cookie_file=cf)
+                except Exception as e:
+                    logger.warning(f"گرفتن اطلاعات پست اینستاگرام از HTML (با کوکی) ناموفق بود: {e}")
+                    result = None
+                if result:
+                    break
 
+        # ریل که فقط عکس کاور گیرمون اومده = شکست؛ کاور رو به‌جای ویدیو نفرست.
+        if result and _is_reel_url(url) and not any(i.type == "video" for i in result.items):
+            logger.warning("برای ریل فقط کاور پیدا شد - به‌عنوان شکست برمی‌گردونیم")
+            return None
         return result
 
     item = data["items"][0]

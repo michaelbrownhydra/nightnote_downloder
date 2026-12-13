@@ -1369,7 +1369,9 @@ def _cookie_targets() -> list[tuple[str, str, str]]:
     """(کد، برچسب، مسیر) مقصدهای قابل‌انتخاب برای آپلود کوکی"""
     targets = [("generic", "🌐 عمومی (همه‌ی سایت‌ها)", settings.COOKIES_FILE)]
     if settings.INSTAGRAM_COOKIE_FILE:
-        targets.append(("instagram", "📸 اینستاگرام", settings.INSTAGRAM_COOKIE_FILE))
+        targets.append(("instagram", "📸 اینستاگرام (اکانت ۱)", settings.INSTAGRAM_COOKIE_FILE))
+        from utils.ig_pool import secondary_path
+        targets.append(("instagram2", "📸 اینستاگرام (اکانت ۲)", secondary_path(settings.INSTAGRAM_COOKIE_FILE)))
     if settings.YOUTUBE_COOKIE_FILE:
         targets.append(("youtube", "▶️ یوتیوب", settings.YOUTUBE_COOKIE_FILE))
     return [t for t in targets if t[2]]
@@ -3792,15 +3794,18 @@ async def _check_instagram_cookie_freshness():
         return
     from utils.instagram_downloader import check_cookie_health
 
-    healthy, detail = await check_cookie_health(settings.INSTAGRAM_COOKIE_FILE)
-    if not healthy:
-        warning = f"🍪 کوکی اینستاگرام سالم نیست: {detail}"
-        logger.warning(warning)
-        for admin_id in settings.ADMIN_IDS:
-            try:
-                await bot.send_message(admin_id, warning)
-            except Exception as e:
-                logger.warning(f"ارسال هشدار کوکی اینستاگرام به ادمین {admin_id} ناموفق بود: {e}")
+    from utils.ig_pool import pool_files
+
+    for _path in (pool_files() or [settings.INSTAGRAM_COOKIE_FILE]):
+        healthy, detail = await check_cookie_health(_path)
+        if not healthy:
+            warning = f"🍪 کوکی اینستاگرام ({os.path.basename(_path)}) سالم نیست: {detail}"
+            logger.warning(warning)
+            for admin_id in settings.ADMIN_IDS:
+                try:
+                    await bot.send_message(admin_id, warning)
+                except Exception as e:
+                    logger.warning(f"ارسال هشدار کوکی اینستاگرام به ادمین {admin_id} ناموفق بود: {e}")
 
 
 async def main():

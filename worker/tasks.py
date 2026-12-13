@@ -2113,12 +2113,28 @@ def download_file(self, job_id: int, quality: str = "best"):
                         )
                         # cmd قبلاً بدون کوکی ساخته شده و job.url همیشه آخرین آیتمشه؛
                         # کوکی رو درست قبل از URL تزریق می‌کنیم بدون بازسازی کل cmd.
-                        cookie_args = instagram_cookie_args
-                        retry_cmd = cmd[:-1] + [*cookie_args, cmd[-1]]
-                        returncode, stderr_text = await _run_ytdlp_with_progress(
-                            retry_cmd, status, settings.DOWNLOAD_TIMEOUT, details=_details
+                        from utils import ig_pool as _ig_pool
+
+                        _ig_markers = (
+                            "login_required", "login required", "rate-limit",
+                            "HTTP Error 400", "HTTP Error 401", "HTTP Error 404",
+                            "checkpoint", "challenge",
                         )
-                        result = type("_Result", (), {"returncode": returncode, "stderr": stderr_text})()
+                        _ig_files = _ig_pool.ordered(_ig_cookie) or [_ig_cookie]
+                        for _cf in _ig_files:
+                            cookie_args = ['--cookies', _cf]
+                            retry_cmd = cmd[:-1] + [*cookie_args, cmd[-1]]
+                            returncode, stderr_text = await _run_ytdlp_with_progress(
+                                retry_cmd, status, settings.DOWNLOAD_TIMEOUT, details=_details
+                            )
+                            result = type("_Result", (), {"returncode": returncode, "stderr": stderr_text})()
+                            if returncode == 0:
+                                _ig_pool.mark_good(_cf)
+                                break
+                            if any(m in (stderr_text or "") for m in _ig_markers):
+                                _ig_pool.mark_bad(_cf, stderr_text or "")
+                                continue
+                            break
 
                     # یوتیوب این‌روزها گاهی IP سرورهای دیتاسنتری رو با 403 رد
                     # می‌کنه (حتی برای ویدیوهای کاملاً عمومی)، چون player_client

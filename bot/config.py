@@ -24,6 +24,9 @@ class Settings(BaseSettings):
     
     # اینستاگرام
     INSTAGRAM_COOKIE_FILE: Optional[str] = None
+    # اکانت‌های اضافه برای چرخش (مسیرها با کاما). فایل دومِ کنار
+    # INSTAGRAM_COOKIE_FILE (مثلاً instagram2.txt) خودکار حساب می‌شه.
+    INSTAGRAM_COOKIE_FILES: str = ""
     # یوتیوب - اختیاری. IP سرورهای دیتاسنتری این‌روزها بعضی‌وقتا از سمت
     # یوتیوب با 403 رد می‌شن (حتی برای ویدیوهای کاملاً عمومی)؛ کوکی یه
     # اکانت لاگین‌شده (فایل Netscape-format، مثل INSTAGRAM_COOKIE_FILE) اگه
