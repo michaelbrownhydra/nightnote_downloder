@@ -1799,6 +1799,22 @@ def download_file(self, job_id: int, quality: str = "best"):
                             if returncode == 0 and not any(temp_dir.glob("*.mp3")):
                                 returncode = 1
 
+                        # فال‌بک: اگه نسخه‌ی اصلی هیچ‌جا پیدا نشد، همون نسخه‌ی slowed/remix/... هم قبوله
+                        if returncode != 0 and _mf:
+                            for _src in (f"ytsearch1:{search_query} audio", f"scsearch1:{search_query}"):
+                                _n = len(YTDLP_CMD)
+                                _loose = [c for c in cmd if c not in (_mf, "--match-filter")]
+                                _loose = _loose[:_n] + [_src] + _loose[_n + 1:]
+                                returncode, stderr_text = await _run_ytdlp_with_progress(
+                                    _loose, status, settings.DOWNLOAD_TIMEOUT, details=_details
+                                )
+                                if returncode == 101:
+                                    returncode = 0
+                                if returncode == 0 and any(temp_dir.glob("*.mp3")):
+                                    logger.info(f"job {job_id}: نسخه‌ی اصلی پیدا نشد، نسخه‌ی جایگزین ({_src.split(':')[0]}) گرفته شد")
+                                    break
+                                returncode = returncode or 1
+
                         # فال‌بک ۲: spotidown.co با مرورگر ابری Steel (MP3 کامل ۳۲۰)
                         if returncode != 0 and settings.STEEL_API_KEY:
                             await status.update(
