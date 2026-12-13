@@ -24,11 +24,18 @@ def _redis_url_with_db(base_url: str, db: int) -> str:
     return urlunsplit((parts.scheme, parts.netloc, f"/{db}", parts.query, parts.fragment))
 
 
+def _ssl_ok(url: str) -> str:
+    """Celery برای rediss:// پارامتر ssl_cert_reqs می‌خواد وگرنه ValueError می‌ده"""
+    if url and url.startswith("rediss://") and "ssl_cert_reqs" not in url:
+        url += ("&" if "?" in url else "?") + "ssl_cert_reqs=CERT_REQUIRED"
+    return url
+
+
 # ایجاد Celery app
 celery_app = Celery(
     "downloader_bot",
-    broker=settings.CELERY_BROKER_URL or settings.REDIS_URL,
-    backend=settings.CELERY_RESULT_BACKEND or _redis_url_with_db(settings.REDIS_URL, settings.REDIS_DB_JOBS),
+    broker=_ssl_ok(settings.CELERY_BROKER_URL or settings.REDIS_URL),
+    backend=_ssl_ok(settings.CELERY_RESULT_BACKEND or _redis_url_with_db(settings.REDIS_URL, settings.REDIS_DB_JOBS)),
 )
 
 # تنظیمات
