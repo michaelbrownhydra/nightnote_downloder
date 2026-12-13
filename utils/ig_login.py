@@ -47,7 +47,7 @@ async def login_and_save(username: str, password: str, target: str) -> tuple[boo
             m = re.search(r'"csrf_token":"([^"]+)"', r.text)
             csrf = m.group(1) if m else None
         if not csrf:
-            r2 = await client.get("https://www.instagram.com/api/v1/web/data/shared_data/")
+            await client.get("https://www.instagram.com/api/v1/web/data/shared_data/")
             csrf = client.cookies.get("csrftoken")
         if not csrf:
             return False, "csrftoken نگرفتم"
