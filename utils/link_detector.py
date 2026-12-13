@@ -82,6 +82,7 @@ class LinkDetector:
         ],
         SiteType.SPOTIFY: [
             r'(?:https?://)?(?:www\.)?spotify\.com',
+            r'(?:https?://)?(?:spotify\.link|spoti\.fi|spotify\.app\.link)/',
         ],
         SiteType.SOUNDCLOUD: [
             r'(?:https?://)?(?:www\.)?soundcloud\.com',
@@ -239,7 +240,7 @@ class LinkDetector:
             return match.group(1) if match else None
 
         elif site_type == SiteType.SPOTIFY:
-            match = re.search(r'spotify\.com/(?:track|playlist|album)/([a-zA-Z0-9]+)', url_lower)
+            match = re.search(r'spotify\.com/(?:intl-[\w-]+/)?(?:track|playlist|album)/([a-zA-Z0-9]+)', url)
             return match.group(1) if match else None
 
         elif site_type == SiteType.SOUNDCLOUD:

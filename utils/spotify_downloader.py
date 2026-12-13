@@ -34,10 +34,41 @@ from typing import Optional
 
 from loguru import logger
 
-_TRACK_RE = re.compile(r"open\.spotify\.com/(?:intl-\w+/)?track/([A-Za-z0-9]+)")
+_TRACK_RE = re.compile(r"open\.spotify\.com/(?:intl-[\w-]+/)?(?:embed/)?track/([A-Za-z0-9]+)")
 _ALBUM_OR_PLAYLIST_RE = re.compile(
-    r"open\.spotify\.com/(?:intl-\w+/)?(?:album|playlist)/([A-Za-z0-9]+)"
+    r"open\.spotify\.com/(?:intl-[\w-]+/)?(?:embed/)?(?:album|playlist)/([A-Za-z0-9]+)"
 )
+_ANY_RE = re.compile(
+    r"open\.spotify\.com/(?:intl-[\w-]+/)?(?:embed/)?(track|album|playlist)/([A-Za-z0-9]{10,40})"
+)
+_URI_RE = re.compile(r"spotify:(track|album|playlist):([A-Za-z0-9]{10,40})")
+_SHORT_RE = re.compile(r"(?:https?://)?(?:spotify\.link|spoti\.fi|spotify\.app\.link)/\S+", re.I)
+_CANON_CACHE: dict[str, str] = {}
+
+
+def canonical_spotify_url(url: str) -> str:
+    """هر شکل لینک اسپاتیفای (intl-xx، embed، کوئری si=، spotify:track: URI،
+    لینک کوتاه spotify.link / spoti.fi) رو به فرم استاندارد
+    https://open.spotify.com/<type>/<id> تبدیل می‌کنه."""
+    if not url:
+        return url
+    url = url.strip()
+    if url in _CANON_CACHE:
+        return _CANON_CACHE[url]
+    out = url
+    m = _ANY_RE.search(url) or _URI_RE.search(url)
+    if not m and _SHORT_RE.search(url):
+        try:
+            from curl_cffi import requests as curl_requests
+            short = url if url.startswith("http") else "https://" + url
+            r = curl_requests.get(short, impersonate="chrome", timeout=_FETCH_TIMEOUT, allow_redirects=True)
+            m = _ANY_RE.search(str(r.url)) or _ANY_RE.search(r.text or "") or _URI_RE.search(r.text or "")
+        except Exception as e:
+            logger.warning(f"باز کردن لینک کوتاه اسپاتیفای ناموفق: {e}")
+    if m:
+        out = f"https://open.spotify.com/{m.group(1)}/{m.group(2)}"
+    _CANON_CACHE[url] = out
+    return out
 # برای پیدا کردن لینک تک‌تکِ ترک‌ها داخل HTML صفحه‌ی پلی‌لیست/آلبوم
 _TRACK_IN_PAGE_RE = re.compile(r"open\.spotify\.com/track/([A-Za-z0-9]{15,25})")
 
@@ -80,11 +111,11 @@ class SpotifyTrack:
 
 
 def is_track_url(url: str) -> bool:
-    return bool(_TRACK_RE.search(url))
+    return bool(_TRACK_RE.search(canonical_spotify_url(url)))
 
 
 def is_playlist_or_album(url: str) -> bool:
-    return bool(_ALBUM_OR_PLAYLIST_RE.search(url))
+    return bool(_ALBUM_OR_PLAYLIST_RE.search(canonical_spotify_url(url)))
 
 
 def _fetch_html_sync(url: str) -> Optional[str]:
@@ -196,6 +227,8 @@ def _fetch_embed_sync(track_id: str, url: str) -> Optional[SpotifyTrack]:
 
 
 async def fetch_spotify_track(url: str) -> Optional[SpotifyTrack]:
+    loop0 = asyncio.get_event_loop()
+    url = await loop0.run_in_executor(None, canonical_spotify_url, url)
     m = _TRACK_RE.search(url)
     if not m:
         return None
@@ -220,14 +253,22 @@ async def fetch_spotify_playlist_tracks(url: str) -> list[str]:
     """لیست URLهای تک‌تکِ ترک‌های یه پلی‌لیست/آلبوم اسپاتیفای رو از خودِ
     HTML صفحه (بدون API) استخراج می‌کنه. هر URL بعداً از همون مسیر تک‌آهنگِ
     دانلود رد می‌شه."""
-    html = await _fetch_html(url)
-    if not html:
-        return []
-
+    loop = asyncio.get_event_loop()
+    url = await loop.run_in_executor(None, canonical_spotify_url, url)
     seen: dict[str, None] = {}
-    for track_id in _TRACK_IN_PAGE_RE.findall(html):
-        track_url = f"https://open.spotify.com/track/{track_id}"
-        seen.setdefault(track_url, None)
+    html = await _fetch_html(url)
+    if html:
+        for track_id in _TRACK_IN_PAGE_RE.findall(html):
+            seen.setdefault(f"https://open.spotify.com/track/{track_id}", None)
+    if not seen:
+        # فال‌بک: صفحه‌ی embed (از IP دیتاسنتر هم باز می‌شه و لیست ترک‌ها رو داره)
+        m = _ALBUM_OR_PLAYLIST_RE.search(url)
+        kind = "album" if "/album/" in url else "playlist"
+        if m:
+            ehtml = await _fetch_html(f"https://open.spotify.com/embed/{kind}/{m.group(1)}")
+            if ehtml:
+                for track_id in re.findall(r"spotify:track:([A-Za-z0-9]{22})", ehtml):
+                    seen.setdefault(f"https://open.spotify.com/track/{track_id}", None)
 
     urls = list(seen.keys())
     if not urls:

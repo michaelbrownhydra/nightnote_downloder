@@ -47,7 +47,8 @@ def _env(name: str) -> str:
 
 
 def is_spotify_track(url: str) -> bool:
-    return "open.spotify.com/" in url and "/track/" in url
+    from utils.spotify_downloader import is_track_url
+    return is_track_url(url)
 
 
 def is_youtube(url: str) -> bool:
