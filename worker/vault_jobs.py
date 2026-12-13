@@ -347,3 +347,98 @@ def start(bot) -> Optional[asyncio.Task]:
         logger.info("صف NightNote Vault: REDIS_URL ابری ست نشده؛ غیرفعال")
         return None
     return asyncio.create_task(VaultJobs(bot, url).run(), name="vault-jobs")
+
+
+# ───────────── آینه‌ی آهنگ‌های دانلودشده توسط کاربرها به انبار ─────────────
+MIRROR_SET = "vault:mirrored"  # file_unique_id ها و کلید «خواننده|عنوان» نرمال‌شده
+MIRROR_MIN_SEC = 45
+MIRROR_MAX_SEC = 15 * 60
+_mirror_redis = None
+_mirror_cfg: dict[str, tuple[float, str]] = {}
+
+
+def mirror_enabled() -> bool:
+    return os.environ.get("VAULT_MIRROR_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def norm_key(performer: str, title: str) -> str:
+    import re
+    def n(s: str) -> str:
+        s = re.sub(r"\(.*?\)|\[.*?\]", " ", str(s or "").lower())
+        s = re.sub(r"\b(official|audio|video|lyrics?|music|hd|hq|remaster(ed)?)\b", " ", s)
+        return re.sub(r"[\W_]+", "", s)
+    return f"k:{n(performer)}|{n(title)}"
+
+
+def is_song(audio, title: str, performer: str) -> bool:
+    """فقط آهنگ: فایل صوتیِ تلگرام با مدت معقول و عنوان؛ ویس/پادکست طولانی/صدای کوتاه رد می‌شه."""
+    if audio is None or not (title or getattr(audio, "title", None)):
+        return False
+    d = getattr(audio, "duration", None) or 0
+    return d == 0 or MIRROR_MIN_SEC <= d <= MIRROR_MAX_SEC
+
+
+async def _mirror_r():
+    global _mirror_redis
+    if _mirror_redis is None:
+        import redis.asyncio as aioredis
+        from bot.config import settings
+        url = _env("VAULT_REDIS_URL") or settings.REDIS_URL
+        if not url or "localhost" in url or "127.0.0.1" in url:
+            return None
+        _mirror_redis = aioredis.from_url(url, decode_responses=True)
+    return _mirror_redis
+
+
+async def mirror_audio(bot, message, title: str = "", performer: str = "") -> bool:
+    """بعد از ارسال موفقِ یه آهنگ به کاربر صدا زده می‌شه؛ یه کپی تمیز (بدون کپشن) با
+    file_id خودِ پیام تو کانال انبار می‌ذاره. تکراری‌ها (همون فایل یا همون خواننده+عنوان) رد می‌شن.
+    هیچ‌وقت خطا بالا نمی‌ده."""
+    try:
+        if not mirror_enabled() or message is None:
+            return False
+        audio = getattr(message, "audio", None)
+        title = title or getattr(audio, "title", "") or ""
+        performer = performer or getattr(audio, "performer", "") or ""
+        if not is_song(audio, title, performer):
+            return False
+        r = await _mirror_r()
+        vault = _env("VAULT_CHAT_ID")
+        if not vault and r is not None:
+            hit = _mirror_cfg.get("chat")
+            if hit and time.time() - hit[0] < 300:
+                vault = hit[1]
+            else:
+                vault = await r.get("vault:chat_id") or ""
+                _mirror_cfg["chat"] = (time.time(), vault)
+        if not vault or str(message.chat.id) == str(vault):
+            return False
+        keys = [f"u:{audio.file_unique_id}"]
+        if title:
+            keys.append(norm_key(performer, title))
+        if r is not None:
+            seen = await r.smismember(MIRROR_SET, keys)
+            if any(seen):
+                return False
+        await bot.send_audio(
+            chat_id=int(vault),
+            audio=audio.file_id,
+            title=clean_name(title) or None,
+            performer=clean_name(performer) or None,
+            duration=getattr(audio, "duration", None) or None,
+        )
+        if r is not None:
+            await r.sadd(MIRROR_SET, *keys)
+        logger.info(f"[vault] آهنگ «{performer} - {title}» به انبار رفت")
+        return True
+    except Exception as e:
+        logger.warning(f"[vault] آینه‌ی آهنگ ناموفق: {type(e).__name__}: {str(e)[:150]}")
+        return False
+
+
+def mirror_audio_bg(bot, message, title: str = "", performer: str = "") -> None:
+    """نسخه‌ی پس‌زمینه تا ارسال به کاربر معطل نشه."""
+    try:
+        asyncio.get_running_loop().create_task(mirror_audio(bot, message, title, performer))
+    except Exception:
+        pass

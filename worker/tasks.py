@@ -1375,12 +1375,14 @@ def download_file(self, job_id: int, quality: str = "best"):
                                         music_caption = (
                                             f"🎵 {html.escape(ig_post.music_title)}" if ig_post.music_title else None
                                         )
-                                        await bot.send_audio(
+                                        _ig_msg = await bot.send_audio(
                                             job.chat_id,
                                             FSInputFile(str(music_path)),
                                             caption=music_caption,
                                             parse_mode="HTML" if music_caption else None,
                                         )
+                                        from worker.vault_jobs import mirror_audio_bg
+                                        mirror_audio_bg(bot, _ig_msg, ig_post.music_title or "")
                                 except Exception as e:
                                     logger.warning(
                                         f"دانلود/ارسال موزیک پس‌زمینه‌ی پست اینستاگرام ناموفق بود (job {job_id}): {e}"
@@ -1419,12 +1421,14 @@ def download_file(self, job_id: int, quality: str = "best"):
                                 )
                                 if music_path and music_path.exists():
                                     music_caption = f"🎵 {html.escape(ig_post.music_title)}" if ig_post.music_title else None
-                                    await bot.send_audio(
+                                    _ig_msg = await bot.send_audio(
                                         job.chat_id,
                                         FSInputFile(str(music_path)),
                                         caption=music_caption,
                                         parse_mode="HTML" if music_caption else None,
                                     )
+                                    from worker.vault_jobs import mirror_audio_bg
+                                    mirror_audio_bg(bot, _ig_msg, ig_post.music_title or "")
                             except Exception as e:
                                 logger.warning(
                                     f"دانلود/ارسال موزیک پس‌زمینه‌ی پست اینستاگرام ناموفق بود (job {job_id}): {e}"
@@ -3099,6 +3103,9 @@ def send_to_telegram(self, job_id: int, file_path: str):
                             **kw,
                         )
                     )
+                    if message:
+                        from worker.vault_jobs import mirror_audio_bg
+                        mirror_audio_bg(bot, message, job.title or "", job.artist or "")
                 elif force_document or (job.file_type == FileType.DOCUMENT and not is_direct_video_file):
                     # thumbnail سند: اول ترجیح با thumbnail دلخواه کاربره (منوی /settings)،
                     # وگرنه اگه ویدیویی بود که به‌زور به‌صورت سند می‌فرستیم (force_document)

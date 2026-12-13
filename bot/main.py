@@ -655,6 +655,11 @@ async def _send_cached_file(target, cached):
             caption = caption[:1010].rstrip() + "…"
         sent = await target.answer_audio(cached.telegram_file_id, caption=caption, parse_mode="HTML")
         await _send_long_caption_remainder(sent, full_caption)
+        try:
+            from worker.vault_jobs import mirror_audio_bg
+            mirror_audio_bg(target.bot, sent, cached.title or "", cached.artist or "")
+        except Exception:
+            pass
     elif cached.file_type == FileType.DOCUMENT:
         full_caption = f"<b>📦 {html.escape(cached.file_name or cached.title or 'فایل')}</b>\n"
         full_caption += body
