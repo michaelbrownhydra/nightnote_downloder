@@ -1768,7 +1768,8 @@ def download_file(self, job_id: int, quality: str = "best"):
                                 ),
                                 force=True,
                             )
-                            sc_cmd = [cmd[0], f"scsearch1:{search_query} audio"] + cmd[2:]
+                            _n = len(YTDLP_CMD)
+                            sc_cmd = cmd[:_n] + [f"scsearch1:{search_query} audio"] + cmd[_n + 1:]
                             returncode, stderr_text = await _run_ytdlp_with_progress(
                                 sc_cmd, status, settings.DOWNLOAD_TIMEOUT, details=_details
                             )
