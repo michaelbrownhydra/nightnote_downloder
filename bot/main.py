@@ -3842,6 +3842,11 @@ async def main():
         return
 
     await set_bot_commands()
+    try:
+        from utils.ig_login import ensure_instagram_cookies
+        await ensure_instagram_cookies(settings.INSTAGRAM_COOKIE_FILE or settings.COOKIES_FILE)
+    except Exception as e:
+        logger.warning(f"لاگین خودکار اینستاگرام: {type(e).__name__}")
     await _check_instagram_cookie_freshness()
 
     logger.info("🔄 polling شروع شد...")
