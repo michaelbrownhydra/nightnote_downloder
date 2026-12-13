@@ -2,6 +2,7 @@
 Tasks برای Celery - دانلود و پردازش فایل‌ها
 """
 import os
+from utils.ytdlp_bin import YTDLP_CMD
 import sys
 import re
 import json
@@ -853,7 +854,7 @@ async def _probe_soundcloud_playlist_tracks(url: str) -> Optional[list[str]]:
     شد، None برمی‌گردونه (یعنی: caller باید مسیر تک‌فایل معمولی رو بره).
     """
     try:
-        list_cmd = ['yt-dlp', '--flat-playlist', '--print', '%(webpage_url)s', url]
+        list_cmd = [*YTDLP_CMD, '--flat-playlist', '--print', '%(webpage_url)s', url]
         list_proc = await asyncio.create_subprocess_exec(
             *list_cmd,
             stdout=asyncio.subprocess.PIPE,
@@ -1714,7 +1715,7 @@ def download_file(self, job_id: int, quality: str = "best"):
                         search_query = build_search_query(track)
                         outtmpl = str(temp_dir / '%(title)s.%(ext)s')
                         cmd = [
-                            'yt-dlp',
+                            *YTDLP_CMD,
                             f'ytsearch1:{search_query} audio',
                             '-x', '--audio-format', 'mp3', '--audio-quality', '0',
                             '-o', outtmpl, '--no-playlist',
@@ -1971,7 +1972,7 @@ def download_file(self, job_id: int, quality: str = "best"):
                         # «فقط آهنگ» از کارت اطلاعات: اول خودِ ویدیو، بعد ffmpeg
                         # (پایین‌تر، بعد از پیدا کردن فایل) MP3 192k ازش درمیاره
                         cmd = [
-                            'yt-dlp',
+                            *YTDLP_CMD,
                             '--format', MP3_FROM_VIDEO_FORMAT,
                             '--merge-output-format', 'mp4',
                             '-o', outtmpl,
@@ -1991,7 +1992,7 @@ def download_file(self, job_id: int, quality: str = "best"):
                         # یوتیوب) تامبنیل رو webp می‌دن که جاسازیش تو ID3 همیشه
                         # پشتیبانی نمی‌شه؛ jpg سازگاری کامل داره.
                         cmd = [
-                            'yt-dlp',
+                            *YTDLP_CMD,
                             '-x',
                             '--audio-format', 'mp3',
                             '--audio-quality', '0',
@@ -2033,7 +2034,7 @@ def download_file(self, job_id: int, quality: str = "best"):
                         }
                         video_format = quality_format_map.get(quality, "bv*+ba/b")
                         cmd = [
-                            'yt-dlp',
+                            *YTDLP_CMD,
                             '--format', video_format,
                             *format_sort_args,
                             '--merge-output-format', 'mp4',
@@ -2061,7 +2062,7 @@ def download_file(self, job_id: int, quality: str = "best"):
                             f"فرمت {quality} برای job {job_id} در دسترس نبود، تلاش دوباره با best"
                         )
                         fallback_cmd = [
-                            'yt-dlp',
+                            *YTDLP_CMD,
                             '--format', 'bv*+ba/b',
                             '-S', 'vcodec:h264,acodec:aac',
                             '--merge-output-format', 'mp4',
@@ -2349,7 +2350,7 @@ def download_file(self, job_id: int, quality: str = "best"):
                                     force=True,
                                 )
                                 title_cmd = [
-                                    'yt-dlp', '--print', '%(title)s %(uploader)s',
+                                    *YTDLP_CMD, '--print', '%(title)s %(uploader)s',
                                     '--skip-download', job.url,
                                 ]
                                 title_proc = await asyncio.create_subprocess_exec(
@@ -2368,7 +2369,7 @@ def download_file(self, job_id: int, quality: str = "best"):
                                 if search_query:
                                     outtmpl_sc = str(temp_dir / '%(title)s.%(ext)s')
                                     sc_cmd = [
-                                        'yt-dlp', f'ytsearch1:{search_query} audio',
+                                        *YTDLP_CMD, f'ytsearch1:{search_query} audio',
                                         '-x', '--audio-format', 'mp3', '--audio-quality', '0',
                                         '-o', outtmpl_sc, '--no-playlist',
                                     ]

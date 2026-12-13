@@ -2,6 +2,7 @@
 استخراج metadata از فایل‌ها و لینک‌ها
 """
 import json
+from utils.ytdlp_bin import YTDLP_CMD
 import asyncio
 import subprocess
 from pathlib import Path
@@ -97,7 +98,7 @@ class MetadataExtractor:
         try:
             # استفاده از yt-dlp برای گرفتن اطلاعات
             cmd = [
-                'yt-dlp',
+                *YTDLP_CMD,
                 '--dump-json',
                 '--no-warnings',
                 '--no-playlist',
