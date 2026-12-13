@@ -3806,6 +3806,10 @@ async def _check_instagram_cookie_freshness():
 async def main():
     logger.info("🚀 بات شروع می‌شود...")
 
+    # حالت سبک: تسک‌های Celery داخل همین پروسه (بدون worker/beat/Redis)
+    from worker import lite as _lite
+    _lite.install()
+
     global _bot_username
     if settings.USE_LOCAL_BOT_API_SERVER:
         # قبل از اولین استفاده از Local Bot API Server، بات باید یک بار از

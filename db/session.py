@@ -3,14 +3,22 @@
 """
 from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine, async_sessionmaker
+import os
+
+from sqlalchemy.pool import NullPool
+
 from bot.config import settings
 
+# تو LITE_MODE تسک‌ها روی threadهای جدا با event loop خودشون اجرا می‌شن؛
+# کانکشن‌های pool‌شده‌ی aiosqlite/asyncpg به یه loop گره می‌خورن، پس NullPool.
+_LITE = os.environ.get("LITE_MODE", "").strip().lower() in ("1", "true", "yes", "on")
+_pool_kwargs = {"poolclass": NullPool} if _LITE else {"pool_pre_ping": True}
 
 # ایجاد engine
 engine = create_async_engine(
     settings.DATABASE_URL,
     echo=False,
-    pool_pre_ping=True,
+    **_pool_kwargs,
     connect_args={
         "timeout": 30,
         "check_same_thread": False,

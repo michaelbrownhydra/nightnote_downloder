@@ -72,6 +72,8 @@ def _tcp_reachable(host: str, port: int, timeout: float = 2.0) -> bool:
 
 def _needs_embedded_redis() -> bool:
     """ردیس توکار فقط وقتی لازمه که REDIS_URL لوکال باشه و چیزی روش نباشه."""
+    if _flag("LITE_MODE", False):
+        return False
     if not _flag("RUN_REDIS", True):
         return False
     if not _flag("RUN_WORKER", True) and not _flag("RUN_BEAT", True):
@@ -121,9 +123,12 @@ def _build_process_list() -> list[tuple[str, list[str]]]:
         # (اجرای yt-dlp) روی SIGCHLD رقابت می‌کنه و WorkerLostError می‌ده.
         "--pool=solo",
     ]
-    if _flag("RUN_WORKER", True):
+    lite = _flag("LITE_MODE", False)
+    if lite:
+        print("[run_all] LITE_MODE: ورکر/بیت Celery بالا نمیان؛ تسک‌ها داخل پروسه‌ی بات اجرا می‌شن.")
+    if _flag("RUN_WORKER", True) and not lite:
         processes.append(("worker", celery_worker_cmd))
-    if _flag("RUN_BEAT", True):
+    if _flag("RUN_BEAT", True) and not lite:
         processes.append((
             "beat",
             [sys.executable, "-m", "celery", "-A", "worker.celery_app", "beat", "--loglevel=info"],
