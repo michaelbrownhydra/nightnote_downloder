@@ -205,6 +205,24 @@ def _classify_download_error(err) -> Optional[str]:
     return classify_download_error(err)
 
 
+
+_VARIANT_WORDS = (
+    ("nightcore", "Nightcore"), ("slowed", "Slowed"), ("slow", "Slowed"), ("reverb", "Reverb"),
+    ("sped up", "Sped Up"), ("speed up", "Sped Up"), ("8d", "8D"), ("remix", "Remix"),
+    ("cover", "Cover"), ("karaoke", "Karaoke"), ("instrumental", "Instrumental"), ("live", "Live"),
+)
+
+
+def _variant_label(found_title: str, original_title: str) -> str:
+    """برچسب نسخه‌ی جایگزین (Slowed/Remix/...) از روی عنوان فایل پیدا‌شده؛ اگه هیچی نبود «Alt Version»."""
+    import re as _re
+    ft, ot = (found_title or "").lower(), (original_title or "").lower()
+    labels: list[str] = []
+    for w, lab in _VARIANT_WORDS:
+        if _re.search(rf"(?<![a-z]){_re.escape(w)}(?![a-z])", ft) and w not in ot and lab not in labels:
+            labels.append(lab)
+    return " + ".join(labels[:2]) or "Alt Version"
+
 async def _notify_capacity_timeout(job_id: int):
     """
     وقتی یه job بیش از حد منتظر آزاد شدن یه اسلات دانلود همزمان می‌مونه
@@ -1800,6 +1818,7 @@ def download_file(self, job_id: int, quality: str = "best"):
                                 returncode = 1
 
                         # فال‌بک: اگه نسخه‌ی اصلی هیچ‌جا پیدا نشد، همون نسخه‌ی slowed/remix/... هم قبوله
+                        _variant = None
                         if returncode != 0 and _mf:
                             for _src in (f"ytsearch1:{search_query} audio", f"scsearch1:{search_query}"):
                                 _n = len(YTDLP_CMD)
@@ -1812,6 +1831,9 @@ def download_file(self, job_id: int, quality: str = "best"):
                                     returncode = 0
                                 if returncode == 0 and any(temp_dir.glob("*.mp3")):
                                     logger.info(f"job {job_id}: نسخه‌ی اصلی پیدا نشد، نسخه‌ی جایگزین ({_src.split(':')[0]}) گرفته شد")
+                                    _variant = _variant_label(
+                                        " ".join(p.stem for p in temp_dir.glob("*.mp3")), track.title
+                                    )
                                     break
                                 returncode = returncode or 1
 
@@ -1880,6 +1902,16 @@ def download_file(self, job_id: int, quality: str = "best"):
                             if not mp3_candidates:
                                 raise RuntimeError("فایل صوتی بعد از دانلود پیدا نشد")
                             file_path = mp3_candidates[0]
+
+                        if _variant and not preview_used:
+                            track.title = f"{track.title} ({_variant})"
+                            try:
+                                job.title = track.title
+                            except Exception:
+                                pass
+                            await DownloadJobCRUD.update_status(
+                                session, job_id, DownloadStatus.DOWNLOADING, title=track.title,
+                            )
 
                         try:
                             await tag_audio_file(file_path, track)
