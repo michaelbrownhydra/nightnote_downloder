@@ -75,6 +75,7 @@ def main() -> int:
     # ورکر همزمان کار می‌کردن؛ حالا مثل Ctrl+C همه تمیز بسته می‌شن.
     signal.signal(signal.SIGTERM, _raise_keyboard_interrupt)
     procs = []
+    gov = None
     log_files = []
     run_logs_dir = ROOT / "logs"
     run_logs_dir.mkdir(exist_ok=True)
@@ -94,8 +95,28 @@ def main() -> int:
                 log_path,
             ))
 
+        # گاورنر CPU: ورکر و ffmpeg/yt-dlp رو وقتی میانگین CPU بالا رفت مکث می‌ده
+        # تا Wispbyte سرور رایگان رو به‌خاطر CPU خاموش نکنه. بات هیچ‌وقت مکث نمی‌کنه.
+        try:
+            from utils.cpu_governor import CpuGovernor
+            gov = CpuGovernor(
+                protect_pids=[p.pid for n, p, _ in procs if n not in ("worker",)],
+                heavy_root_pids=[p.pid for n, p, _ in procs if n == "worker"],
+            )
+            print(f"[run.py] گاورنر CPU: enabled={gov.enabled} target={gov.target} window={gov.window}s")
+        except Exception as e:
+            gov = None
+            print(f"[run.py] گاورنر CPU لود نشد: {e}")
+
         # منتظر می‌مونیم تا یکی از پردازش‌ها تموم بشه (یعنی کرش کرده یا متوقف شده)
         while True:
+            if gov is not None:
+                try:
+                    gov.tick()
+                except Exception as e:
+                    print(f"[run.py] خطای گاورنر: {e}")
+                    gov.release_all()
+                    gov = None
             for name, proc, log_path in procs:
                 code = proc.poll()
                 if code is not None:
@@ -107,6 +128,11 @@ def main() -> int:
         print("\n[run.py] دریافت Ctrl+C — در حال بستن همه‌ی پردازش‌ها...")
         return 0
     finally:
+        try:
+            if gov is not None:
+                gov.release_all()
+        except Exception:
+            pass
         for name, proc, _log_path in procs:
             if proc.poll() is None:
                 proc.terminate()

@@ -1,0 +1,139 @@
+"""گاورنر CPU برای پلن رایگان Wispbyte.
+
+Wispbyte سرور رایگان رو وقتی میانگین CPU مدتی بالای ~۱۵٪ بمونه خاموش می‌کنه.
+این ماژول میانگین مصرف کل کانتینر رو (cgroup، یا جمع /proc) روی یه پنجره‌ی
+لغزان اندازه می‌گیره و وقتی از سقف رد شد، پروسه‌های سنگین (ورکر دانلود و
+ffmpeg/yt-dlp) رو با SIGSTOP مکث و بعد با SIGCONT ادامه می‌ده. بات تلگرام
+(polling) هیچ‌وقت متوقف نمی‌شه.
+
+تنظیم با env: CPU_GOV_TARGET (پیش‌فرض 0.12 = ۱۲٪ یک هسته)،
+CPU_GOV_WINDOW (ثانیه، پیش‌فرض 90)، CPU_GOV_ENABLED=0 برای خاموش‌کردن.
+"""
+from __future__ import annotations
+
+import os
+import signal
+import time
+from collections import deque
+
+HEAVY_NAMES = ("ffmpeg", "ffprobe", "yt-dlp", "aria2c")
+_TICK = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
+
+
+def _cgroup_usage_s() -> float | None:
+    try:
+        with open("/sys/fs/cgroup/cpu.stat") as f:
+            for line in f:
+                if line.startswith("usage_usec"):
+                    return int(line.split()[1]) / 1e6
+    except Exception:
+        pass
+    for p in ("/sys/fs/cgroup/cpuacct/cpuacct.usage", "/sys/fs/cgroup/cpu,cpuacct/cpuacct.usage"):
+        try:
+            with open(p) as f:
+                return int(f.read().strip()) / 1e9
+        except Exception:
+            pass
+    return None
+
+
+def _procs():
+    """(pid, ppid, comm, cpu_seconds) برای همه‌ی پروسه‌های قابل‌دیدن."""
+    out = []
+    for d in os.listdir("/proc"):
+        if not d.isdigit():
+            continue
+        try:
+            with open(f"/proc/{d}/stat") as f:
+                s = f.read()
+            comm = s[s.index("(") + 1: s.rindex(")")]
+            rest = s[s.rindex(")") + 2:].split()
+            ppid = int(rest[1])
+            cpu = (int(rest[11]) + int(rest[12]) + int(rest[13]) + int(rest[14])) / _TICK
+            out.append((int(d), ppid, comm, cpu))
+        except Exception:
+            continue
+    return out
+
+
+class CpuGovernor:
+    def __init__(self, protect_pids=(), heavy_root_pids=()):
+        self.enabled = os.environ.get("CPU_GOV_ENABLED", "1") != "0"
+        self.target = float(os.environ.get("CPU_GOV_TARGET", "0.12"))
+        self.window = float(os.environ.get("CPU_GOV_WINDOW", "90"))
+        self.protect = set(protect_pids) | {os.getpid()}
+        self.heavy_roots = set(heavy_root_pids)
+        self.samples: deque = deque()
+        self.paused: set[int] = set()
+        self.use_cgroup = _cgroup_usage_s() is not None
+        self.last_log = 0.0
+        self.pauses = 0
+
+    def _usage(self, procs) -> float:
+        if self.use_cgroup:
+            v = _cgroup_usage_s()
+            if v is not None:
+                return v
+        return sum(p[3] for p in procs)
+
+    def _targets(self, procs):
+        children = {}
+        for pid, ppid, comm, _ in procs:
+            children.setdefault(ppid, []).append(pid)
+        tgt = set()
+        stack = list(self.heavy_roots)
+        while stack:
+            p = stack.pop()
+            if p in tgt:
+                continue
+            tgt.add(p)
+            stack.extend(children.get(p, ()))
+        for pid, _, comm, _ in procs:
+            if any(comm.startswith(n) for n in HEAVY_NAMES):
+                tgt.add(pid)
+        alive = {p[0] for p in procs}
+        return (tgt & alive) - self.protect
+
+    def _signal(self, pids, sig):
+        for p in pids:
+            try:
+                os.kill(p, sig)
+            except Exception:
+                pass
+
+    def tick(self):
+        if not self.enabled:
+            return
+        now = time.monotonic()
+        procs = _procs()
+        u = self._usage(procs)
+        self.samples.append((now, u))
+        while len(self.samples) > 2 and now - self.samples[0][0] > self.window:
+            self.samples.popleft()
+        t0, u0 = self.samples[0]
+        if now - t0 < 5:
+            return
+        avg = (u - u0) / (now - t0)
+        if not self.paused and avg > self.target:
+            self.paused = self._targets(procs)
+            if self.paused:
+                self.pauses += 1
+                self._signal(self.paused, signal.SIGSTOP)
+        elif self.paused:
+            if avg < self.target * 0.75:
+                self._signal(self.paused, signal.SIGCONT)
+                self.paused = set()
+            else:  # پروسه‌های سنگین تازه هم مکث بشن
+                new = self._targets(procs) - self.paused
+                if new:
+                    self._signal(new, signal.SIGSTOP)
+                    self.paused |= new
+        if now - self.last_log > 600:
+            self.last_log = now
+            print(f"[cpu-gov] میانگین {self.window:.0f}s: {avg*100:.1f}% (سقف {self.target*100:.0f}%) "
+                  f"مکث‌ها تا الان: {self.pauses} منبع={'cgroup' if self.use_cgroup else 'proc'}", flush=True)
+
+    def release_all(self):
+        if self.paused:
+            self._signal(self.paused, signal.SIGCONT)
+            self.paused = set()
