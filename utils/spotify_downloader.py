@@ -145,15 +145,74 @@ def _parse_track_meta(html: str, url: str) -> Optional[SpotifyTrack]:
     )
 
 
+def _fetch_embed_sync(track_id: str, url: str) -> Optional[SpotifyTrack]:
+    """فال‌بک: صفحه‌ی embed + oEmbed رسمی اسپاتیفای (وقتی صفحه‌ی اصلی از IP
+    دیتاسنتر بلاک می‌شه یا تگ‌های meta نداره)."""
+    import json as _json
+    try:
+        from curl_cffi import requests as curl_requests
+    except ImportError:
+        return None
+    title = artist = cover_url = preview_url = None
+    try:
+        r = curl_requests.get(
+            f"https://open.spotify.com/oembed?url=https://open.spotify.com/track/{track_id}",
+            impersonate="chrome", timeout=_FETCH_TIMEOUT,
+        )
+        if r.status_code == 200:
+            d = r.json()
+            title = (d.get("title") or "").strip() or None
+            cover_url = d.get("thumbnail_url")
+    except Exception as e:
+        logger.warning(f"oEmbed اسپاتیفای ناموفق: {e}")
+    try:
+        r = curl_requests.get(
+            f"https://open.spotify.com/embed/track/{track_id}",
+            impersonate="chrome", timeout=_FETCH_TIMEOUT,
+        )
+        if r.status_code == 200:
+            html = r.text
+            m = re.search(r'"artists":(\[[^\]]*\])', html)
+            if m:
+                try:
+                    names = [a.get("name") for a in _json.loads(m.group(1)) if a.get("name")]
+                    artist = ", ".join(names) or None
+                except Exception:
+                    pass
+            if not title:
+                mt = re.search(r'"name":"([^"]+)","uri":"spotify:track:', html)
+                if mt:
+                    title = mt.group(1)
+            pm = _PREVIEW_URL_RE.search(html.replace("\\/", "/"))
+            preview_url = pm.group(0) if pm else None
+    except Exception as e:
+        logger.warning(f"embed اسپاتیفای ناموفق: {e}")
+    if not title:
+        return None
+    return SpotifyTrack(
+        title=title, artist=artist, album=None, cover_url=cover_url,
+        spotify_url=url, preview_url=preview_url,
+    )
+
+
 async def fetch_spotify_track(url: str) -> Optional[SpotifyTrack]:
-    if not is_track_url(url):
+    m = _TRACK_RE.search(url)
+    if not m:
         return None
     html = await _fetch_html(url)
-    if not html:
-        return None
-    track = _parse_track_meta(html, url)
+    track = _parse_track_meta(html, url) if html else None
+    if not track or not track.artist:
+        loop = asyncio.get_event_loop()
+        fb = await loop.run_in_executor(None, _fetch_embed_sync, m.group(1), url)
+        if fb:
+            if track:
+                track.artist = track.artist or fb.artist
+                track.preview_url = track.preview_url or fb.preview_url
+                track.cover_url = track.cover_url or fb.cover_url
+            else:
+                track = fb
     if not track:
-        logger.error(f"پارس تگ‌های meta صفحه‌ی اسپاتیفای {url} ناموفق بود")
+        logger.error(f"گرفتن اطلاعات ترک اسپاتیفای {url} ناموفق بود (صفحه و embed)")
     return track
 
 
