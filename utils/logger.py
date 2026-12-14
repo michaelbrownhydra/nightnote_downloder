@@ -77,24 +77,28 @@ def setup_logger():
         diagnose=False,
     )
 
-    # فایل لاگ روزانه
-    logger.add(
-        "logs/bot_{time:YYYY-MM-DD}.log",
-        rotation="00:00",
-        retention="30 days",
-        level=level,
-        encoding="utf-8",
-        format="{time:HH:mm:ss} | {level} | {name}:{line} | {message}",
-        diagnose=False,
-    )
+    try:
+        # فایل لاگ روزانه
+        logger.add(
+            "logs/bot_{time:YYYY-MM-DD}.log",
+            rotation="00:00",
+            retention="30 days",
+            level=level,
+            encoding="utf-8",
+            format="{time:HH:mm:ss} | {level} | {name}:{line} | {message}",
+            diagnose=False,
+        )
 
-    # فایل خطا جدا
-    logger.add(
-        "logs/errors_{time:YYYY-MM-DD}.log",
-        rotation="00:00",
-        retention="60 days",
-        level="ERROR",
-        encoding="utf-8",
-        backtrace=True,
-        diagnose=False,
-    )
+        # فایل خطا جدا
+        logger.add(
+            "logs/errors_{time:YYYY-MM-DD}.log",
+            rotation="00:00",
+            retention="60 days",
+            level="ERROR",
+            encoding="utf-8",
+            backtrace=True,
+            diagnose=False,
+        )
+    except OSError:
+        # فایل‌سیستم read-only (مثلاً Hostless): فقط کنسول
+        pass

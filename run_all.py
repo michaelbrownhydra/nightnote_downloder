@@ -86,6 +86,23 @@ def _needs_embedded_redis() -> bool:
     return not _tcp_reachable(host, port)
 
 
+
+def _writable_logs_dir():
+    """پوشه‌ی لاگ قابل‌نوشتن؛ روی فایل‌سیستم read-only (Hostless) None یعنی stdout."""
+    if _flag("LOG_TO_STDOUT", False):
+        return None
+    for d in (ROOT / "logs", Path(os.environ.get("TMPDIR", "/tmp")) / "nightnote_logs"):
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+            probe = d / ".write_probe"
+            probe.write_text("ok")
+            probe.unlink()
+            return d
+        except OSError:
+            continue
+    print("[run_all] هیچ پوشه‌ی لاگ قابل‌نوشتنی نیست؛ لاگ‌ها به stdout می‌رن.", flush=True)
+    return None
+
 def _build_process_list() -> list[tuple[str, list[str]]]:
     processes: list[tuple[str, list[str]]] = []
 
@@ -154,8 +171,7 @@ def main() -> int:
     signal.signal(signal.SIGINT, _on_signal)
     signal.signal(signal.SIGTERM, _on_signal)
 
-    run_logs_dir = ROOT / "logs"
-    run_logs_dir.mkdir(exist_ok=True)
+    run_logs_dir = _writable_logs_dir()
     processes = _build_process_list()
     if not processes:
         print("[run_all] هیچ پردازشی برای اجرا انتخاب نشده (همه‌ی RUN_* خاموشن).")
@@ -164,13 +180,18 @@ def main() -> int:
     try:
         for name, cmd in processes:
             print(f"[run_all] در حال اجرای {name}: {' '.join(cmd)}")
-            log_path = run_logs_dir / f"run_{name}.log"
-            log_file = open(log_path, "a", buffering=1)
-            log_files.append(log_file)
-            log_file.write(f"\n\n===== شروع اجرا: {time.strftime('%Y-%m-%d %H:%M:%S')} =====\n")
+            if run_logs_dir is None:
+                # فایل‌سیستم read-only (مثلاً Hostless): خروجی مستقیم به stdout کانتینر
+                log_path = None
+                log_file = None
+            else:
+                log_path = run_logs_dir / f"run_{name}.log"
+                log_file = open(log_path, "a", buffering=1)
+                log_files.append(log_file)
+                log_file.write(f"\n\n===== شروع اجرا: {time.strftime('%Y-%m-%d %H:%M:%S')} =====\n")
             procs.append((
                 name,
-                subprocess.Popen(cmd, cwd=ROOT, stdout=log_file, stderr=subprocess.STDOUT),
+                subprocess.Popen(cmd, cwd=ROOT, stdout=log_file, stderr=subprocess.STDOUT if log_file else None),
                 log_path,
             ))
 
