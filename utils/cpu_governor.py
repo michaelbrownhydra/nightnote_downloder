@@ -8,6 +8,12 @@ ffmpeg/yt-dlp) رو با SIGSTOP مکث و بعد با SIGCONT ادامه می�
 
 تنظیم با env: CPU_GOV_TARGET (پیش‌فرض 0.12 = ۱۲٪ یک هسته)،
 CPU_GOV_WINDOW (ثانیه، پیش‌فرض 90)، CPU_GOV_ENABLED=0 برای خاموش‌کردن.
+
+نکته‌ها (۲۰۲۶-۱۲-۱۴): تو LITE_MODE ورکر جدا نیست و yt-dlp معمولاً با
+«python -m yt_dlp» اجرا می‌شه (comm=python)، پس قبلاً هیچ‌چیز مکث نمی‌شد.
+حالا هر پروسه‌ی فرزندِ پروسه‌های اصلی (بات/صف/وب) سنگین حساب می‌شه، و اگه
+باز هم میانگین بالای سقف موند (CPU_GOV_HARD=1، پیش‌فرض)، خود پروسه‌های اصلی
+هم چند ثانیه مکث می‌شن (تلگرام آپدیت‌ها رو نگه می‌داره، چیزی گم نمی‌شه).
 """
 from __future__ import annotations
 
@@ -16,7 +22,8 @@ import signal
 import time
 from collections import deque
 
-HEAVY_NAMES = ("ffmpeg", "ffprobe", "yt-dlp", "aria2c")
+HEAVY_NAMES = ("ffmpeg", "ffprobe", "yt-dlp", "aria2c", "spotdl")
+HEAVY_CMD_MARKERS = ("yt_dlp", "yt-dlp", "spotdl", "ffmpeg")
 _TICK = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
 
 
@@ -35,6 +42,14 @@ def _cgroup_usage_s() -> float | None:
         except Exception:
             pass
     return None
+
+
+def _cmdline(pid: int) -> str:
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return f.read().replace(b"\0", b" ").decode("utf-8", "ignore")
+    except Exception:
+        return ""
 
 
 def _procs():
@@ -59,9 +74,16 @@ def _procs():
 class CpuGovernor:
     def __init__(self, protect_pids=(), heavy_root_pids=()):
         self.enabled = os.environ.get("CPU_GOV_ENABLED", "1") != "0"
-        self.target = float(os.environ.get("CPU_GOV_TARGET", "0.12"))
+        self.target = float(os.environ.get("CPU_GOV_TARGET", "0.10"))
+        self.hard = os.environ.get("CPU_GOV_HARD", "1") != "0"
+        self.hard_max = float(os.environ.get("CPU_GOV_HARD_MAX", "20"))  # حداکثر ثانیه مکث پروسه‌ی اصلی
+        self.hard_since = 0.0
+        self.hard_paused: set[int] = set()
+        self.over_since = 0.0
         self.window = float(os.environ.get("CPU_GOV_WINDOW", "90"))
-        self.protect = set(protect_pids) | {os.getpid()}
+        self.me = os.getpid()
+        self.roots = set(protect_pids)
+        self.protect = set(protect_pids) | {self.me}
         self.heavy_roots = set(heavy_root_pids)
         self.samples: deque = deque()
         self.paused: set[int] = set()
@@ -88,9 +110,21 @@ class CpuGovernor:
                 continue
             tgt.add(p)
             stack.extend(children.get(p, ()))
+        # همه‌ی نوه/فرزندهای پروسه‌های اصلی (yt-dlp، ffmpeg، ...) سنگین‌ان
+        stack = [c for r in self.roots for c in children.get(r, ())]
+        while stack:
+            p = stack.pop()
+            if p in tgt:
+                continue
+            tgt.add(p)
+            stack.extend(children.get(p, ()))
         for pid, _, comm, _ in procs:
             if any(comm.startswith(n) for n in HEAVY_NAMES):
                 tgt.add(pid)
+            elif comm.startswith("python") and pid not in self.protect:
+                cl = _cmdline(pid)
+                if any(m in cl for m in HEAVY_CMD_MARKERS):
+                    tgt.add(pid)
         alive = {p[0] for p in procs}
         return (tgt & alive) - self.protect
 
@@ -114,6 +148,7 @@ class CpuGovernor:
         if now - t0 < 5:
             return
         avg = (u - u0) / (now - t0)
+        self._hard(now, avg, procs)
         if not self.paused and avg > self.target:
             self.paused = self._targets(procs)
             if self.paused:
@@ -133,7 +168,36 @@ class CpuGovernor:
             print(f"[cpu-gov] میانگین {self.window:.0f}s: {avg*100:.1f}% (سقف {self.target*100:.0f}%) "
                   f"مکث‌ها تا الان: {self.pauses} منبع={'cgroup' if self.use_cgroup else 'proc'}", flush=True)
 
+    def _hard(self, now, avg, procs):
+        """آخرین سنگر: اگه چیزی برای مکث نبود و میانگین بالای سقف موند، پروسه‌های اصلی
+        رو هم کوتاه مکث بده تا Wispbyte سرور رو خاموش نکنه."""
+        if not self.hard:
+            return
+        alive = {p[0] for p in procs}
+        if avg <= self.target:
+            self.over_since = 0.0
+        elif not self.over_since:
+            self.over_since = now
+        if self.hard_paused:
+            if avg < self.target * 0.75 or now - self.hard_since > self.hard_max:
+                self._signal(self.hard_paused, signal.SIGCONT)
+                self.hard_paused = set()
+                self.hard_since = now  # از این لحظه دوباره شمارش
+            return
+        # فقط وقتی مکثِ معمولی ۲۰ ثانیه جواب نداده
+        if (avg > self.target * 1.15 and self.over_since and now - self.over_since > 20
+                and now - self.hard_since > 10):
+            roots = (self.roots & alive) - {self.me}
+            if roots:
+                self.hard_paused = roots
+                self.hard_since = now
+                self.pauses += 1
+                self._signal(roots, signal.SIGSTOP)
+
     def release_all(self):
+        if self.hard_paused:
+            self._signal(self.hard_paused, signal.SIGCONT)
+            self.hard_paused = set()
         if self.paused:
             self._signal(self.paused, signal.SIGCONT)
             self.paused = set()
