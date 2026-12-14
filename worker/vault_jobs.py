@@ -31,9 +31,18 @@ JOBS_KEY = "vault:jobs"
 HB_KEY = "vault:hb"
 K2M_KEY = "vault:k2m"
 DEFAULT_DONE_URL = "https://dashai-bot.livershit.kdns.fr/vault/done"
-BRPOP_TIMEOUT = 50
-HB_EVERY = 40
-HB_TTL = 120
+HBW_PREFIX = "vault:hbw:"     # heartbeat هر ورکر (JSON)
+PROC_PREFIX = "vault:proc:"   # لیست «در حال کار» هر ورکر (BLMOVE)
+LOCK_PREFIX = "vault:lock:"   # قفل هر آهنگ (key) تا دو ورکر یه آهنگ رو دوبار پست نکنن
+BLOCK_SECONDS = 120           # بلاک BLMOVE؛ بلندتر = دستور کمتر تو Upstash
+BRPOP_TIMEOUT = BLOCK_SECONDS  # سازگاری
+HB_EVERY = 120
+HB_TTL = 330                  # Dash AI بدون vault:hb بعد از ۳ دقیقه لینک می‌ده؛ TTL > ۲×HB_EVERY
+REAP_EVERY = 600
+MAX_TRIES = 2                 # job ای که ۲ بار ورکرش مُرد (مثلاً OOM) دیگه برنمی‌گرده
+LOCK_TTL = 900
+LOCK_POLL = 15
+LOCK_WAIT_MAX = 8 * 60
 MAX_AUDIO_MB = 49  # Bot API ابری: سقف آپلود ۵۰ مگ
 JOB_MAX_AGE = 15 * 60  # job قدیمی‌تر از این (مثلاً بعد از ری‌استارت طولانی) فقط «ناموفق» گزارش می‌شه
 
@@ -90,6 +99,29 @@ def parse_print(stdout: str) -> Optional[dict]:
             except ValueError:
                 continue
     return None
+
+
+def ytdlp_cache_dir() -> Path:
+    from bot.config import settings
+    d = Path(settings.TEMP_DIR) / "ytdlp-cache"
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    return d
+
+
+def writable_cookie_copy(cookie: Optional[str], out_dir: Path) -> Optional[str]:
+    """یه کپی از فایل کوکی تو پوشه‌ی job (yt-dlp فایل کوکی رو بازنویسی می‌کنه؛ اصلش ممکنه
+    read-only یا هم‌زمان دست ورکر دیگه باشه)."""
+    if not cookie or not os.path.isfile(cookie):
+        return None
+    try:
+        dst = Path(out_dir) / "cookies.txt"
+        shutil.copyfile(cookie, dst)
+        return str(dst)
+    except OSError:
+        return None
 
 
 def search_src(title: str, performer: str, site: str = "ytsearch1") -> str:
@@ -152,6 +184,10 @@ async def download_audio(job: dict, out_dir: Path) -> tuple[Optional[dict], str]
     cookie = resolve_cookie_file(settings.YOUTUBE_COOKIE_FILE, settings.COOKIES_FILE) if yt_like else None
     timeout = min(int(getattr(settings, "DOWNLOAD_TIMEOUT", 600) or 600), 600)
 
+    # فایل‌سیستم read-only (Hostless): yt-dlp کوکی رو آخر کار تو همون فایل می‌نویسه و کش رو تو
+    # ~/.cache؛ هر دو باید زیر TEMP_DIR (قابل‌نوشتن) باشن، وگرنه yt-dlp با Errno 30 کد ≠۰ برمی‌گردونه
+    cookie = writable_cookie_copy(cookie, out_dir)
+    base_extra = [*base_extra, "--cache-dir", str(ytdlp_cache_dir())]
     attempts: list[tuple[str, list[str]]] = [(src, list(base_extra))]
     if yt_like:
         for client in ("mweb", "android", "tv"):
@@ -171,8 +207,9 @@ async def download_audio(job: dict, out_dir: Path) -> tuple[Optional[dict], str]
             if page and page[0].startswith("https://soundcloud.com/"):
                 s = page[0]
         rc, out, err = await _run(build_cmd(YTDLP_CMD, s, out_dir, extra), timeout)
-        info = parse_print(out) if rc == 0 else None
-        if info and info.get("filepath") and Path(info["filepath"]).exists():
+        # rc ≠ 0 ولی فایل کامل ساخته شده (مثلاً خطای ذخیره‌ی کوکی موقع بستن yt-dlp) هم قبوله
+        info = parse_print(out)
+        if info and info.get("filepath") and Path(info["filepath"]).exists() and Path(info["filepath"]).stat().st_size > 0:
             info["source"] = s
             return info, ""
         last_err = (err or out or f"rc={rc}").strip().splitlines()[-1:] or [f"rc={rc}"]
@@ -182,11 +219,30 @@ async def download_audio(job: dict, out_dir: Path) -> tuple[Optional[dict], str]
 
 
 class VaultJobs:
-    def __init__(self, bot, redis_url: str):
+    """یه مصرف‌کننده‌ی صف. چند سرور (Wispbyte اصلی، Wispbyte پشتیبان، Hostless) هم‌زمان
+    همین صف رو می‌خونن:
+      • BLMOVE هر job رو اتمی به لیست «در حال کار»ِ همین ورکر (vault:proc:<name>) می‌بره؛
+        اگه ورکر وسط کار بمیره (OOM/ری‌استارت/قطع اتصال)، ورکرِ زنده‌ی دیگه (reaper) بعد از
+        خاموش‌شدن heartbeatش job رو برمی‌گردونه به صف (حداکثر MAX_TRIES بار، بعد «ناموفق»).
+      • قفل vault:lock:<key> نمی‌ذاره دو ورکر یه آهنگ رو هم‌زمان دانلود و دوبار تو انبار پست کنن.
+      • heartbeat هر ورکر جدا (vault:hbw:<name>) + کلید مشترک vault:hb که Dash AI می‌خونه.
+    مصرف Upstash (پلن رایگان ۵۰۰ هزار دستور/ماه) عمداً کمه: بلاک ۱۲۰ ثانیه، heartbeat هر ۱۲۰ ثانیه،
+    بدون PINGِ health-check."""
+
+    def __init__(self, bot, redis_url: str, name: Optional[str] = None):
         self.bot = bot
         self.redis_url = redis_url
         self.r = None
+        self.name = clean_worker_name(name or worker_name())
+        self.proc_key = PROC_PREFIX + self.name
+        self.mode = "vault-only" if _flag("VAULT_ONLY") else "main"
+        self.busy_job = ""
+        self.busy_key = ""
+        self.stats = {"done": 0, "fail": 0}
+        self.started = int(time.time())
         self._cfg_cache: dict[str, tuple[float, str]] = {}
+        self._use_blmove = True
+        self._last_reap = 0.0
 
     async def _cfg(self, env_name: str, redis_key: str, default: str = "") -> str:
         v = _env(env_name)
@@ -203,23 +259,121 @@ class VaultJobs:
             self._cfg_cache[redis_key] = (time.time(), v)
         return v or default
 
+    # ───── heartbeat / lease ─────
+    def hb_payload(self) -> str:
+        return json.dumps({"ts": int(time.time()), "mode": self.mode, "busy": self.busy_job,
+                           "done": self.stats["done"], "fail": self.stats["fail"], "up": self.started},
+                          separators=(",", ":"))
+
+    async def beat(self):
+        """یه ضربان: کلید مشترک + کلید خودِ ورکر؛ و اگه وسط کاره، تمدید قفل آهنگ."""
+        await self.r.set(HB_KEY, str(int(time.time())), ex=HB_TTL)
+        await self.r.set(HBW_PREFIX + self.name, self.hb_payload(), ex=HB_TTL)
+        if self.busy_key:
+            await self.r.expire(LOCK_PREFIX + self.busy_key, LOCK_TTL)
+
     async def _heartbeat(self):
         while True:
             try:
-                await self.r.set(HB_KEY, str(int(time.time())), ex=HB_TTL)
+                await self.beat()
             except Exception as e:
                 logger.warning(f"[vault] heartbeat: {type(e).__name__}")
+            try:
+                if time.time() - self._last_reap > REAP_EVERY:
+                    self._last_reap = time.time()
+                    await self.reap()
+            except Exception as e:
+                logger.warning(f"[vault] reaper: {type(e).__name__}: {str(e)[:120]}")
             await asyncio.sleep(HB_EVERY)
+
+    async def _requeue(self, raw: str, why: str) -> None:
+        """یه job رو (با tries+1) برمی‌گردونه سر صف؛ بعد از MAX_TRIES «ناموفق» گزارش می‌شه."""
+        try:
+            job = json.loads(raw)
+        except ValueError:
+            return
+        job["tries"] = int(job.get("tries") or 0) + 1
+        if job["tries"] > MAX_TRIES:
+            logger.warning(f"[vault] job {job.get('job_id')} بعد از {MAX_TRIES} بار مردن ورکر کنار گذاشته شد ({why})")
+            await self.notify({"job_id": str(job.get("job_id") or ""), "ok": False, "error": f"worker died x{job['tries']}"})
+            return
+        await self.r.rpush(JOBS_KEY, json.dumps(job, ensure_ascii=False))  # سمت راست = اولین job بعدی
+        logger.info(f"[vault] job {job.get('job_id')} برگشت به صف ({why}, تلاش {job['tries']})")
+
+    async def recover_own(self) -> int:
+        """بعد از ری‌استارت: jobهای نیمه‌کاره‌ی زندگی قبلیِ همین ورکر برمی‌گردن به صف."""
+        n = 0
+        while True:
+            raw = await self.r.rpop(self.proc_key)
+            if not raw:
+                return n
+            await self._requeue(raw, "restart")
+            n += 1
+
+    async def reap(self) -> int:
+        """jobهای ورکرهایی که heartbeatشون تموم شده (مُردن) برمی‌گردن به صف."""
+        n = 0
+        keys = await self.r.keys(PROC_PREFIX + "*") or []
+        for pk in keys:
+            if pk == self.proc_key:
+                continue
+            owner = pk[len(PROC_PREFIX):]
+            if await self.r.exists(HBW_PREFIX + owner):
+                continue
+            while True:
+                raw = await self.r.rpop(pk)  # اتمی: هر آیتم فقط به یه reaper می‌رسه
+                if not raw:
+                    break
+                await self._requeue(raw, f"worker {owner} dead")
+                n += 1
+        return n
+
+    # ───── صف ─────
+    async def pop(self) -> Optional[str]:
+        if self._use_blmove:
+            try:
+                return await self.r.blmove(JOBS_KEY, self.proc_key, BLOCK_SECONDS, "RIGHT", "LEFT")
+            except Exception as e:
+                if "unknown command" not in str(e).lower() and "not supported" not in str(e).lower():
+                    raise
+                logger.warning("[vault] BLMOVE پشتیبانی نمی‌شه؛ BRPOP (بدون بازیابیِ job ورکرِ مرده)")
+                self._use_blmove = False
+        item = await self.r.brpop(JOBS_KEY, timeout=BLOCK_SECONDS)
+        if not item:
+            return None
+        raw = item[1]
+        try:
+            await self.r.lpush(self.proc_key, raw)
+        except Exception:
+            pass
+        return raw
+
+    async def _done_with(self, raw: str) -> None:
+        for _ in range(3):
+            try:
+                await self.r.lrem(self.proc_key, 1, raw)
+                return
+            except Exception:
+                await asyncio.sleep(2)
 
     async def run(self):
         import redis.asyncio as aioredis
 
-        self.r = aioredis.from_url(
-            self.redis_url, decode_responses=True,
-            socket_timeout=BRPOP_TIMEOUT + 20, socket_connect_timeout=15, health_check_interval=30,
-        )
+        kw = dict(decode_responses=True, socket_timeout=BLOCK_SECONDS + 30, socket_connect_timeout=15,
+                  socket_keepalive=True, retry_on_timeout=False)
+        ka = _keepalive_opts()
+        if ka:
+            kw["socket_keepalive_options"] = ka
+        self.r = aioredis.from_url(self.redis_url, **kw)
+        try:
+            await self.beat()
+            n = await self.recover_own()
+            if n:
+                logger.info(f"[vault] {n} job نیمه‌کاره از قبل از ری‌استارت برگشت به صف")
+        except Exception as e:
+            logger.warning(f"[vault] شروع: {type(e).__name__}: {str(e)[:120]}")
         hb = asyncio.create_task(self._heartbeat())
-        logger.info("📦 صف NightNote Vault فعال شد")
+        logger.info(f"📦 صف NightNote Vault فعال شد (ورکر {self.name}، {self.mode})")
         try:  # تشخیص: بات تو کانال انبار چه دسترسی‌ای داره
             vault = await self._cfg("VAULT_CHAT_ID", "vault:chat_id")
             me = await self.bot.get_me()
@@ -232,28 +386,45 @@ class VaultJobs:
         try:
             while True:
                 try:
-                    item = await self.r.brpop(JOBS_KEY, timeout=BRPOP_TIMEOUT)
+                    raw = await self.pop()
                     backoff = 5
-                    if not item:
+                    if not raw:
                         continue
                     try:
-                        job = json.loads(item[1])
-                    except ValueError:
-                        logger.warning("[vault] job خراب رد شد")
-                        continue
-                    await self.handle(job)
+                        await self.process_raw(raw)
+                    finally:
+                        await self._done_with(raw)
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:
+                    if _is_transient_redis(e):
+                        # اتصال بیکارِ Upstash گاهی بی‌صدا می‌میره («Timeout reading from …»): فوری وصل دوباره
+                        logger.info(f"[vault] اتصال Redis تازه شد ({type(e).__name__})")
+                        await asyncio.sleep(1)
+                        continue
                     logger.warning(f"[vault] حلقه‌ی صف: {type(e).__name__}: {str(e)[:120]}")
                     await asyncio.sleep(backoff)
                     backoff = min(backoff * 2, 120)
         finally:
             hb.cancel()
 
+    async def process_raw(self, raw: str) -> None:
+        try:
+            job = json.loads(raw)
+        except ValueError:
+            logger.warning("[vault] job خراب رد شد")
+            return
+        self.busy_job = str(job.get("job_id") or "")
+        try:
+            await self.handle(job)
+        finally:
+            self.busy_job = ""
+
     async def notify(self, payload: dict) -> bool:
         import httpx
 
+        ok = bool(payload.get("ok"))
+        self.stats["done" if ok else "fail"] += 1
         url = await self._cfg("VAULT_DONE_URL", "vault:done_url", DEFAULT_DONE_URL)
         secret = await self._cfg("VAULT_SHARED_SECRET", "vault:secret")
         if not secret:
@@ -262,7 +433,7 @@ class VaultJobs:
         for i in range(3):
             try:
                 async with httpx.AsyncClient(timeout=30) as c:
-                    res = await c.post(url, json=payload, headers={"X-Vault-Secret": secret})
+                    res = await c.post(url, json={**payload, "worker": self.name}, headers={"X-Vault-Secret": secret})
                 if res.status_code < 500:
                     if res.status_code != 200:
                         logger.warning(f"[vault] done → {res.status_code}")
@@ -272,8 +443,55 @@ class VaultJobs:
             await asyncio.sleep(3 * (i + 1))
         return False
 
+    async def _existing(self, key: str) -> Optional[int]:
+        if not key or key.startswith("|"):
+            return None
+        try:
+            mid = await self.r.hget(K2M_KEY, key)
+        except Exception:
+            mid = None
+        return int(mid) if mid else None
+
+    async def _acquire(self, key: str, job_id: str) -> tuple[bool, Optional[int]]:
+        """قفل آهنگ. (True, None) یعنی خودمون دانلود کنیم؛ (False, mid) یعنی ورکر دیگه
+        همین آهنگ رو گذاشت و mid رو برمی‌گردونیم؛ (True, None) بعد از مهلت هم یعنی خودمون."""
+        if not key or key.startswith("|"):
+            return True, None
+        lk = LOCK_PREFIX + key
+        waited = 0.0
+        while True:
+            try:
+                if await self.r.set(lk, f"{self.name}:{job_id}", nx=True, ex=LOCK_TTL):
+                    self.busy_key = key
+                    mid = await self._existing(key)  # شاید همین الان یکی دیگه تمومش کرده باشه
+                    return (False, mid) if mid else (True, None)
+            except Exception:
+                return True, None  # Redis در دسترس نیست: بی‌قفل ادامه (Dash تکراری رو خودش حذف می‌کنه)
+            mid = await self._existing(key)
+            if mid:
+                return False, mid
+            try:  # قفل مالِ همین job از ورکرِ مُرده‌ست (job برگشته به صف): تصاحبش کن
+                holder = await self.r.get(lk) or ""
+            except Exception:
+                holder = ""
+            if holder.endswith(f":{job_id}"):
+                await self.r.set(lk, f"{self.name}:{job_id}", ex=LOCK_TTL)
+                self.busy_key = key
+                return True, None
+            if waited >= LOCK_WAIT_MAX:
+                return True, None
+            await asyncio.sleep(LOCK_POLL)
+            waited += LOCK_POLL
+
+    async def _release(self, key: str):
+        if self.busy_key and self.busy_key == key:
+            self.busy_key = ""
+            try:
+                await self.r.delete(LOCK_PREFIX + key)
+            except Exception:
+                pass
+
     async def handle(self, job: dict):
-        from aiogram.types import FSInputFile
         from bot.config import settings
 
         job_id = str(job.get("job_id") or "")
@@ -289,18 +507,19 @@ class VaultJobs:
             return
         key = str(job.get("key") or "")
         # قبلاً تو انبار گذاشته شده؟ (Dash AI و همین ماژول key→message_id رو تو vault:k2m نگه می‌دارن)
-        if key and not key.startswith("|"):
-            try:
-                mid = await self.r.hget(K2M_KEY, key)
-            except Exception:
-                mid = None
-            if mid:
-                await self.notify({**base, "ok": True, "existing": True, "message_id": int(mid)})
-                return
+        mid = await self._existing(key)
+        if mid:
+            await self.notify({**base, "ok": True, "existing": True, "message_id": mid})
+            return
+        mine, mid = await self._acquire(key, job_id)
+        if not mine:
+            logger.info(f"[vault] job {job_id}: همین آهنگ رو ورکر دیگه گذاشت → پیام {mid}")
+            await self.notify({**base, "ok": True, "existing": True, "message_id": mid})
+            return
 
         out_dir = Path(settings.TEMP_DIR) / "vault" / job_id
-        out_dir.mkdir(parents=True, exist_ok=True)
         try:
+            out_dir.mkdir(parents=True, exist_ok=True)
             info, err = await download_audio(job, out_dir)
             if not info:
                 await self.notify({**base, "ok": False, "error": err or "download failed"})
@@ -315,12 +534,13 @@ class VaultJobs:
             thumb = await _make_thumb(thumbs[0] if thumbs else None, out_dir)
             duration = int(float(info.get("duration") or 0)) or None
             src_url = info.get("webpage_url") or (job.get("url") if str(job.get("url", "")).startswith("http") else "")
+            fname = audio_filename(title, performer)
             try:
                 msg = await self.bot.send_audio(
                     chat_id=int(vault),
-                    audio=FSInputFile(str(path), filename=audio_filename(title, performer)),
+                    audio=_input_file(self.bot, path, fname),
                     title=title or None, performer=performer or None, duration=duration,
-                    thumbnail=FSInputFile(str(thumb)) if thumb else None,
+                    thumbnail=_input_file(self.bot, thumb) if thumb else None,
                     caption=src_url or None,
                     request_timeout=300,
                 )
@@ -330,11 +550,11 @@ class VaultJobs:
                 logger.warning(f"[vault] send_audio {job_id}: {str(e1)[:200]} → بدون کاور/کپشن دوباره")
                 msg = await self.bot.send_audio(
                     chat_id=int(vault),
-                    audio=FSInputFile(str(path), filename=audio_filename(title, performer)),
+                    audio=_input_file(self.bot, path, fname),
                     title=(title or "")[:64] or None, performer=(performer or "")[:64] or None,
                     request_timeout=300,
                 )
-            a = msg.audio
+            a = getattr(msg, "audio", None)
             if key and not key.startswith("|"):
                 try:
                     await self.r.hset(K2M_KEY, key, str(msg.message_id))
@@ -342,8 +562,8 @@ class VaultJobs:
                     pass
             await self.notify({
                 **base, "ok": True, "message_id": msg.message_id,
-                "file_unique_id": a.file_unique_id if a else "", "file_id": a.file_id if a else "",
-                "file_name": (a.file_name if a else "") or "", "duration": (a.duration if a else duration) or 0,
+                "file_unique_id": getattr(a, "file_unique_id", "") or "", "file_id": getattr(a, "file_id", "") or "",
+                "file_name": getattr(a, "file_name", "") or "", "duration": getattr(a, "duration", None) or duration or 0,
                 "title": title, "performer": performer, "url": src_url or "",
             })
             logger.info(f"[vault] job {job_id} → پیام {msg.message_id} تو انبار")
@@ -351,7 +571,48 @@ class VaultJobs:
             logger.warning(f"[vault] job {job_id}: {type(e).__name__}: {str(e)[:150]}")
             await self.notify({**base, "ok": False, "error": f"{type(e).__name__}: {str(e)[:120]}"})
         finally:
+            await self._release(key)
             shutil.rmtree(out_dir, ignore_errors=True)
+
+
+def _input_file(bot, path, filename: Optional[str] = None):
+    """LiteFile برای LiteBot (VAULT_ONLY)، وگرنه FSInputFileِ aiogram."""
+    fc = getattr(bot, "file_cls", None)
+    if fc is not None:
+        return fc(str(path), filename)
+    from aiogram.types import FSInputFile
+    return FSInputFile(str(path), filename=filename) if filename else FSInputFile(str(path))
+
+
+def _is_transient_redis(e: Exception) -> bool:
+    n = type(e).__name__
+    return n in ("TimeoutError", "ConnectionError", "BusyLoadingError") or "Timeout reading" in str(e) \
+        or "Connection closed" in str(e) or "Connection reset" in str(e)
+
+
+def _keepalive_opts() -> dict:
+    import socket as _s
+    opts = {}
+    for name, val in (("TCP_KEEPIDLE", 60), ("TCP_KEEPINTVL", 20), ("TCP_KEEPCNT", 3)):
+        c = getattr(_s, name, None)
+        if c is not None:
+            opts[c] = val
+    return opts
+
+
+def _flag(name: str) -> bool:
+    return (os.environ.get(name) or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def worker_name() -> str:
+    """اسم پایدار ورکر: VAULT_WORKER_NAME، وگرنه hostname (رو Wispbyte ثابته)."""
+    import socket as _s
+    return _env("VAULT_WORKER_NAME") or (_s.gethostname() or "worker")
+
+
+def clean_worker_name(s: str) -> str:
+    import re
+    return (re.sub(r"[^A-Za-z0-9_.-]+", "-", str(s or "")).strip("-") or "worker")[:40]
 
 
 def start(bot) -> Optional[asyncio.Task]:

@@ -91,7 +91,9 @@ def _writable_logs_dir():
     """پوشه‌ی لاگ قابل‌نوشتن؛ روی فایل‌سیستم read-only (Hostless) None یعنی stdout."""
     if _flag("LOG_TO_STDOUT", False):
         return None
-    for d in (ROOT / "logs", Path(os.environ.get("TMPDIR", "/tmp")) / "nightnote_logs"):
+    # فقط پوشه‌ی خود پروژه: روی هاستی که اون read-only ـه (Hostless) لاگ تو /tmp کسی نمی‌بینه،
+    # پس مستقیم stdout تا تو پنل لاگ‌های هاست دیده بشه
+    for d in (ROOT / "logs",):
         try:
             d.mkdir(parents=True, exist_ok=True)
             probe = d / ".write_probe"
@@ -204,7 +206,8 @@ def main() -> int:
                 protect_pids=[p.pid for n, p, _ in procs if n != "worker"],
                 heavy_root_pids=[p.pid for n, p, _ in procs if n == "worker"],
             )
-            print(f"[run_all] گاورنر CPU: enabled={gov.enabled} target={gov.target} window={gov.window}s", flush=True)
+            print(f"[run_all] گاورنر CPU: enabled={gov.enabled} target={gov.target} window={gov.window}s"
+                  f"{' (' + gov.disabled_reason + ')' if getattr(gov, 'disabled_reason', '') else ''}", flush=True)
         except Exception as e:
             print(f"[run_all] گاورنر CPU لود نشد: {e}", flush=True)
 

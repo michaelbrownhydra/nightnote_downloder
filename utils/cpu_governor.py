@@ -44,6 +44,28 @@ def _cgroup_usage_s() -> float | None:
     return None
 
 
+def cgroup_cpu_quota(root: str = "/sys/fs/cgroup") -> float | None:
+    """سقف CPU کانتینر به «تعداد هسته» (مثلاً 0.1 روی Hostless رایگان، 0.35 روی Wispbyte)؛ None یعنی نامحدود/نامعلوم."""
+    try:
+        with open(f"{root}/cpu.max") as f:
+            q, p = f.read().split()[:2]
+        if q != "max" and int(p) > 0:
+            return int(q) / int(p)
+        return None
+    except Exception:
+        pass
+    try:
+        with open(f"{root}/cpu/cpu.cfs_quota_us") as f:
+            q = int(f.read().strip())
+        with open(f"{root}/cpu/cpu.cfs_period_us") as f:
+            p = int(f.read().strip())
+        if q > 0 and p > 0:
+            return q / p
+    except Exception:
+        pass
+    return None
+
+
 def _cmdline(pid: int) -> str:
     try:
         with open(f"/proc/{pid}/cmdline", "rb") as f:
@@ -75,6 +97,14 @@ class CpuGovernor:
     def __init__(self, protect_pids=(), heavy_root_pids=()):
         self.enabled = os.environ.get("CPU_GOV_ENABLED", "1") != "0"
         self.target = float(os.environ.get("CPU_GOV_TARGET", "0.10"))
+        # میزبانی که خودش CPU رو به اندازه‌ی سقف ما محدود کرده (Hostless: 0.1 vCPU) گاورنر لازم نداره؛
+        # اونجا مکث فقط کار رو کندتر می‌کرد (دانلود انبار → تایم‌اوت Dash AI)
+        self.quota = cgroup_cpu_quota()
+        self.disabled_reason = ""
+        if self.enabled and os.environ.get("CPU_GOV_ENABLED") != "1" and self.quota is not None \
+                and self.quota <= self.target * 1.5:
+            self.enabled = False
+            self.disabled_reason = f"cgroup quota {self.quota:.2f} core ≤ 1.5×target"
         self.hard = os.environ.get("CPU_GOV_HARD", "1") != "0"
         self.hard_max = float(os.environ.get("CPU_GOV_HARD_MAX", "20"))  # حداکثر ثانیه مکث پروسه‌ی اصلی
         self.hard_since = 0.0

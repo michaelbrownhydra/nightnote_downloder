@@ -10,19 +10,23 @@
 اجرا: VAULT_ONLY=1 python run_all.py  (یا مستقیم: python vault_worker.py)
 """
 import asyncio
+import os
 
-from aiogram import Bot
-from loguru import logger
+os.environ.setdefault("VAULT_ONLY", "1")  # پکیج worker بدون Celery/tasks لود بشه (RAM کمتر)
 
-from bot.config import settings
-from utils.logger import setup_logger
+from loguru import logger  # noqa: E402
+
+from bot.config import settings  # noqa: E402
+from utils.logger import setup_logger  # noqa: E402
 
 
 async def main() -> None:
     setup_logger()
     from worker import vault_jobs
+    from worker.vault_bot import LiteBot
 
-    bot = Bot(token=settings.BOT_TOKEN)
+    # بدون aiogram (~۱۵۰ مگ RAM کمتر)؛ LiteBot هیچ‌وقت getUpdates صدا نمی‌زنه → 409 نمی‌شه
+    bot = LiteBot(settings.BOT_TOKEN)
     try:
         task = vault_jobs.start(bot)
         if task is None:
