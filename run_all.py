@@ -98,6 +98,11 @@ def _build_process_list() -> list[tuple[str, list[str]]]:
              "--protected-mode", "no", "--daemonize", "no"],
         ))
 
+    if _flag("VAULT_ONLY", False):
+        # سرور پشتیبان: فقط صف NightNote Vault (بدون وب/polling/Celery)
+        print("[run_all] VAULT_ONLY: فقط صف انبار بالا میاد.")
+        return [("vault", [sys.executable, str(ROOT / "vault_worker.py")])]
+
     if _flag("RUN_WEB", True):
         processes.append(("web", [sys.executable, "-m", "webapp.server"]))
 
